@@ -36,15 +36,12 @@ func NewTransferRepository(store *Store, sourceConnID, targetConnID string) *Tra
 
 // ---------- DDL 表名改写 ----------
 
-// identAlternatives 生成标识符四种引用形式的正则备选（双引号/方括号/反引号/裸）。
-func identAlternatives(name string) string {
-	escaped := regexp.QuoteMeta(name)
-	return fmt.Sprintf(`"%s"|\[%s\]|`+"`%s`"+`|%s`, escaped, escaped, escaped, escaped)
-}
-
+// createTableNameRe 匹配 CREATE TABLE 头部的表名，支持四种引用形式（双引号/方括号/
+// 反引号/裸）。裸标识符按 SQLite 规则允许任意非 ASCII 字符（中文表名不加引号也合法）。
 var createTableNameRe = regexp.MustCompile(
 	`(?is)^(\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)` +
-		`("((?:[^"]|"")+)"|\[([^\]]+)\]|` + "`([^`]+)`" + `|([A-Za-z_][A-Za-z0-9_$]*))`)
+		`("((?:[^"]|"")+)"|\[([^\]]+)\]|` + "`([^`]+)`" +
+		`|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))`)
 
 // rewriteCreateTableName 把 CREATE TABLE 原文中的表名替换为新表名（保持其余原文不变）。
 func rewriteCreateTableName(ddl, newName string) (string, error) {
@@ -59,17 +56,193 @@ func rewriteCreateTableName(ddl, newName string) (string, error) {
 	return m[1] + quoted + strings.TrimSpace(ddl)[len(m[0]):], nil
 }
 
-// rewriteOnTable 把 DDL 中的 `ON <旧表> (` 子句（索引/触发器）改写为新表名。
-// onRe 由调用方按旧表名编译一次复用（每次 Apply 旧表名固定，避免逐条 DDL 重编译）；
-// onRe 为 nil 表示新旧表名相同，无需改写。
-func rewriteOnTable(ddl string, onRe *regexp.Regexp, quotedNew string) (string, bool) {
-	if onRe == nil {
-		return ddl, true
+// rewriteOnTarget 把 CREATE INDEX / CREATE TRIGGER 语句头部 `ON <表>` 的表名替换为新表名。
+// 从左到右按词法扫描：跳过空白、注释与引号内的内容，只在括号深度为 0 的位置匹配关键字。
+//   - 触发器：先找到事件关键字 UPDATE / INSERT / DELETE，其后的第一个顶层 ON 即目标表
+//     （UPDATE OF "on" 这类列名在引号内，不会误判；WHEN 子句与触发器体里的 JOIN … ON
+//     位于目标表之后，不在扫描范围内）；
+//   - 索引：第一个顶层 ON（其后的 WHERE 子句同样在目标表之后）。
+//
+// ON 后的表名支持四种引用形式（裸名可含非 ASCII 字符）与 schema.table 前缀（只替换
+// 表名部分）。定位到的表名与源表不符、或无法定位时返回 false，由调用方整体回滚。
+func rewriteOnTarget(ddl, sourceTable, quotedNew string) (string, bool) {
+	s := ddl
+	n := len(s)
+	depth := 0
+	kind := ""         // TRIGGER / INDEX
+	seenEvent := false // 触发器：是否已越过事件关键字
+	i := 0
+	for i < n {
+		c := s[i]
+		switch {
+		case isSQLSpace(c):
+			i++
+		case c == '-' && i+1 < n && s[i+1] == '-':
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < n && s[i+1] == '*':
+			j := strings.Index(s[i+2:], "*/")
+			if j < 0 {
+				return "", false
+			}
+			i += j + 4
+		case c == '\'', c == '"', c == '`':
+			j := scanQuoted(s, i)
+			if j < 0 {
+				return "", false
+			}
+			i = j
+		case c == '[':
+			j := strings.IndexByte(s[i+1:], ']')
+			if j < 0 {
+				return "", false
+			}
+			i += j + 2
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth == 0 {
+				return "", false
+			}
+			depth--
+			i++
+		case depth > 0:
+			i++
+		case isBareIdentStart(c):
+			j := i + 1
+			for j < n && isBareIdentPart(s[j]) {
+				j++
+			}
+			switch word := strings.ToUpper(s[i:j]); {
+			case kind == "":
+				if word == "TRIGGER" || word == "INDEX" {
+					kind = word
+				}
+			case kind == "TRIGGER" && !seenEvent:
+				seenEvent = word == "UPDATE" || word == "INSERT" || word == "DELETE"
+			default:
+				if word == "ON" {
+					return replaceOnTarget(s, j, sourceTable, quotedNew)
+				}
+			}
+			i = j
+		default:
+			i++
+		}
 	}
-	if !onRe.MatchString(ddl) {
-		return ddl, false
+	return "", false
+}
+
+// replaceOnTarget 解析 ON 之后的表名（可带 schema. 前缀），与源表名一致时替换为新表名。
+func replaceOnTarget(s string, pos int, sourceTable, quotedNew string) (string, bool) {
+	var start, end int
+	var name string
+	for i := pos; ; {
+		j := skipSpaceAndComments(s, i)
+		v, e, ok := scanIdentifier(s, j)
+		if !ok {
+			return "", false
+		}
+		start, end, name = j, e, v
+		i = skipSpaceAndComments(s, e)
+		if i < len(s) && s[i] == '.' {
+			i++
+			continue
+		}
+		break
 	}
-	return onRe.ReplaceAllString(ddl, "${1}"+quotedNew+"${2}"), true
+	if !strings.EqualFold(name, sourceTable) {
+		return "", false
+	}
+	return s[:start] + quotedNew + s[end:], true
+}
+
+// scanIdentifier 读取 i 处的标识符，返回其真实名字（去掉引用与转义）与结束位置。
+func scanIdentifier(s string, i int) (string, int, bool) {
+	if i >= len(s) {
+		return "", 0, false
+	}
+	switch c := s[i]; {
+	case c == '"' || c == '`':
+		end := scanQuoted(s, i)
+		if end < 0 {
+			return "", 0, false
+		}
+		inner := s[i+1 : end-1]
+		if c == '"' {
+			inner = strings.ReplaceAll(inner, `""`, `"`)
+		}
+		return inner, end, true
+	case c == '[':
+		j := strings.IndexByte(s[i+1:], ']')
+		if j < 0 {
+			return "", 0, false
+		}
+		return s[i+1 : i+1+j], i + j + 2, true
+	case isBareIdentStart(c):
+		j := i + 1
+		for j < len(s) && isBareIdentPart(s[j]) {
+			j++
+		}
+		return s[i:j], j, true
+	}
+	return "", 0, false
+}
+
+// scanQuoted 返回以 i 处引号开头的引号单元的结束位置（不含）；” 与 "" 是转义。
+func scanQuoted(s string, i int) int {
+	quote := s[i]
+	for j := i + 1; j < len(s); j++ {
+		if s[j] != quote {
+			continue
+		}
+		if quote != '`' && j+1 < len(s) && s[j+1] == quote {
+			j++
+			continue
+		}
+		return j + 1
+	}
+	return -1
+}
+
+// skipSpaceAndComments 返回 i 起第一个空白与注释之后的位置。
+func skipSpaceAndComments(s string, i int) int {
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case isSQLSpace(c):
+			i++
+		case c == '-' && i+1 < len(s) && s[i+1] == '-':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(s) && s[i+1] == '*':
+			j := strings.Index(s[i+2:], "*/")
+			if j < 0 {
+				return len(s)
+			}
+			i += j + 4
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// isBareIdentStart / isBareIdentPart 按 SQLite 规则判断裸标识符的字符：
+// 首字符为 ASCII 字母、下划线或任意非 ASCII 字符，其余字符另加数字与 $。
+func isBareIdentStart(c byte) bool {
+	return c >= 0x80 || c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isBareIdentPart(c byte) bool {
+	return isBareIdentStart(c) || c == '$' || (c >= '0' && c <= '9')
+}
+
+func isSQLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
 }
 
 // ---------- 预检 ----------
@@ -151,17 +324,20 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 		return 0, err
 	}
 
-	// 表名改写规则按旧表名编译一次，索引/触发器循环复用
 	quotedTarget, err := identifier.ValidateAndQuote(req.TargetTable)
 	if err != nil {
 		return 0, fmt.Errorf("目标表名非法: %w", err)
 	}
-	var onRe *regexp.Regexp
-	if req.SourceTable != req.TargetTable {
-		onRe, err = regexp.Compile(`(?i)(\bON\s+)(?:` + identAlternatives(req.SourceTable) + `)(\s*\()`)
-		if err != nil {
-			return 0, fmt.Errorf("构建表名改写规则失败: %v", err)
+	// 新旧表名不同时，索引/触发器的 ON 子句要改指向新表名
+	rewriteOn := func(ddl, what string) (string, error) {
+		if req.SourceTable == req.TargetTable {
+			return ddl, nil
 		}
+		rewritten, ok := rewriteOnTarget(ddl, req.SourceTable, quotedTarget)
+		if !ok {
+			return "", fmt.Errorf("%s DDL 无法改写目标表名（已回滚）: %s", what, ddl)
+		}
+		return rewritten, nil
 	}
 
 	tx, err := tgtDB.BeginTx(ctx, nil)
@@ -187,9 +363,9 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 	// 索引/触发器按原文重建（ON 子句改写为目标表名；名称冲突时整体回滚）
 	if req.IncludeIndexes {
 		for _, ddl := range preview.IndexDDLs {
-			rewritten, ok := rewriteOnTable(ddl, onRe, quotedTarget)
-			if !ok {
-				return 0, fmt.Errorf("索引 DDL 无法改写目标表名（已回滚）: %s", ddl)
+			rewritten, err := rewriteOn(ddl, "索引")
+			if err != nil {
+				return 0, err
 			}
 			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
 				return 0, fmt.Errorf("创建索引失败（已回滚）: %w", err)
@@ -198,9 +374,9 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 	}
 	if req.IncludeTriggers {
 		for _, ddl := range preview.TriggerDDLs {
-			rewritten, ok := rewriteOnTable(ddl, onRe, quotedTarget)
-			if !ok {
-				return 0, fmt.Errorf("触发器 DDL 无法改写目标表名（已回滚）: %s", ddl)
+			rewritten, err := rewriteOn(ddl, "触发器")
+			if err != nil {
+				return 0, err
 			}
 			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
 				return 0, fmt.Errorf("创建触发器失败（已回滚）: %w", err)
@@ -234,7 +410,7 @@ func (r *TransferRepository) copyData(
 	}
 	quotedCols := make([]string, 0, len(columns))
 	for _, c := range columns {
-		q, err := identifier.ValidateAndQuote(c)
+		q, err := identifier.QuoteExisting(c)
 		if err != nil {
 			return 0, fmt.Errorf("源列名非法: %w", err)
 		}
@@ -252,7 +428,7 @@ func (r *TransferRepository) copyData(
 	}
 	defer insertStmt.Close()
 
-	srcQ, err := identifier.ValidateAndQuote(req.SourceTable)
+	srcQ, err := identifier.QuoteExisting(req.SourceTable)
 	if err != nil {
 		return 0, err
 	}

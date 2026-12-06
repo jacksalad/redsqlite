@@ -267,3 +267,45 @@ func TestTransferForeignKeyWarning(t *testing.T) {
 		t.Fatalf("缺少外键缺失提示: %v", preview.Warnings)
 	}
 }
+
+// 回归（P2-20）：传输到不同的表名且连带触发器时必然失败——ON 子句的改写规则要求表名后
+// 紧跟左括号（这是索引的形态），触发器的 `ON <表>` 后面没有括号，永远匹配不上，
+// 整个传输回滚并报"触发器 DDL 无法改写目标表名"。
+func TestTransferRenamesTableWithTriggers(t *testing.T) {
+	svc, srcConn, tgtConn, _, tgtDB, _ := newTransferFixture(t)
+
+	result, err := svc.ApplyTransfer(domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "users",
+		TargetConnID: tgtConn, TargetTable: "members",
+		IncludeData: true, IncludeIndexes: true, IncludeTriggers: true,
+	})
+	if err != nil {
+		t.Fatalf("改表名传输（连带触发器）失败: %v", err)
+	}
+	if result.RowsCopied != 3 {
+		t.Fatalf("行数错误: %+v", result)
+	}
+	var trgSQL, idxSQL string
+	if err := tgtDB.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_users_log'`).Scan(&trgSQL); err != nil {
+		t.Fatalf("读取目标触发器失败: %v", err)
+	}
+	if err := tgtDB.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_users_name'`).Scan(&idxSQL); err != nil {
+		t.Fatalf("读取目标索引失败: %v", err)
+	}
+	if !strings.Contains(trgSQL, `ON "members" BEGIN`) || !strings.Contains(idxSQL, `ON "members"(`) {
+		t.Fatalf("触发器/索引应指向新表名:\n%s\n%s", trgSQL, idxSQL)
+	}
+
+	// 触发器挂在 members 上：往 members 插入会触发
+	if _, err := tgtDB.Exec(`CREATE TABLE logs (msg TEXT, at TEXT)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	if _, err := tgtDB.Exec(`INSERT INTO members (name) VALUES ('新')`); err != nil {
+		t.Fatalf("插入失败: %v", err)
+	}
+	var logCount int
+	tgtDB.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&logCount)
+	if logCount != 1 {
+		t.Fatalf("触发器未挂到新表上: logs 行数 %d", logCount)
+	}
+}

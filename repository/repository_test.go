@@ -456,6 +456,47 @@ func TestQueryRepository(t *testing.T) {
 	}
 }
 
+// 回归：INSERT … RETURNING 曾按写入执行——显示"影响 0 行"，返回的行被丢弃。
+// 它既是写入又有结果集：返回行要展示，影响行数 = 返回行数（每影响一行返回一行）。
+func TestExecuteInsertReturning(t *testing.T) {
+	store, conn := newTestStore(t)
+	query := NewQueryRepository(store, conn)
+	ctx := context.Background()
+
+	res, err := query.Execute(ctx, "INSERT INTO users (name, score) VALUES ('赵六', 60) RETURNING id, name", 0)
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if !res.IsQuery || len(res.Columns) != 2 || res.Columns[0] != "id" || len(res.Rows) != 1 {
+		t.Errorf("RETURNING 的返回行应作为结果集展示: %+v", res)
+	}
+	if res.RowsAffected != 1 {
+		t.Errorf("RETURNING 语句的写入行数错误: %d", res.RowsAffected)
+	}
+	if countRows(t, store, conn, "users") != 4 {
+		t.Errorf("数据应已写入，实际 users 共 %d 行", countRows(t, store, conn, "users"))
+	}
+
+	// 结果被行数上限截断时：返回行数只是"至少写入了这么多"
+	res, err = query.Execute(ctx, "UPDATE users SET score = 0 RETURNING id", 2)
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if !res.IsQuery || len(res.Rows) != 2 || !res.Truncated || res.RowsAffected != 2 {
+		t.Errorf("截断的 RETURNING 结果: rows=%d truncated=%v affected=%d", len(res.Rows), res.Truncated, res.RowsAffected)
+	}
+
+	// 多语句里同理
+	batch, err := query.ExecuteBatch(ctx, []string{"INSERT INTO logs (msg) VALUES ('r1') RETURNING msg"}, 0)
+	if err != nil {
+		t.Fatalf("ExecuteBatch 失败: %v", err)
+	}
+	item := batch.Items[0]
+	if !item.IsQuery || item.Result == nil || len(item.Result.Rows) != 1 || item.Result.RowsAffected != 1 {
+		t.Errorf("批量里的 RETURNING 语句结果错误: %+v", item)
+	}
+}
+
 func TestExecuteBatch(t *testing.T) {
 	store, conn := newTestStore(t)
 	query := NewQueryRepository(store, conn)
@@ -1012,6 +1053,50 @@ func TestExecRedesignPlanChunked(t *testing.T) {
 	if len(callbacks) != 1 || callbacks[0] != 2 {
 		t.Fatalf("WITHOUT ROWID 进度回调错误: %v", callbacks)
 	}
+
+	// 无主键表：服务层生成的计划显式带 rowid 分块拷贝，多块下 rowid 仍逐行保持原值
+	if _, err := db.Exec(`CREATE TABLE nokey_src (v TEXT);
+		INSERT INTO nokey_src(rowid, v) VALUES (10, 'a'), (700, 'b'), (900, 'c'), (5000, 'd'), (6000, 'e'), (90000, 'f'), (90001, 'g')`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	defer db.Exec(`DROP TABLE IF EXISTS __rs_tmp_nokey`)
+	plan3 := RedesignPlan{
+		Pre: []string{`CREATE TABLE "__rs_tmp_nokey" ("v" TEXT)`},
+		Copy: &RedesignCopyStep{
+			Target:     `"__rs_tmp_nokey"`,
+			TargetCols: []string{"rowid", `"v"`},
+			Source:     `"nokey_src"`,
+			SourceCols: []string{"rowid", `"v"`},
+			ByRowid:    true,
+			Total:      7,
+		},
+	}
+	callbacks = nil
+	if err := repo.ExecRedesignPlan(ctx, plan3, 2, func(copied int64) {
+		callbacks = append(callbacks, copied)
+	}); err != nil {
+		t.Fatalf("带 rowid 的分块重建失败: %v", err)
+	}
+	var got []string
+	rows, err := db.Query(`SELECT rowid FROM "__rs_tmp_nokey" ORDER BY rowid`)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	for rows.Next() {
+		var rid int64
+		if err := rows.Scan(&rid); err != nil {
+			rows.Close()
+			t.Fatalf("读取失败: %v", err)
+		}
+		got = append(got, fmt.Sprint(rid))
+	}
+	rows.Close()
+	if want := []string{"10", "700", "900", "5000", "6000", "90000", "90001"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("分块拷贝后 rowid 应保持原值: %v", got)
+	}
+	if len(callbacks) != 4 || callbacks[0] != 2 || callbacks[3] != 7 {
+		t.Errorf("带 rowid 的分块进度回调错误: %v", callbacks)
+	}
 }
 
 // PRAGMA table_info 的 dflt_value 必须回填到 ColumnInfo.DefaultValue：结构页的
@@ -1115,5 +1200,66 @@ func TestGetTableMeta(t *testing.T) {
 		if meta.Kind != w.kind || meta.Strict != w.strict {
 			t.Errorf("%s = %+v，期望 kind=%s strict=%v", table, meta, w.kind, w.strict)
 		}
+	}
+}
+
+// 回归：设置里开启 WAL 时，只读数据库打不开——journal_mode(WAL) 需要改写文件头，
+// 在 mode=ro 连接上失败，并被报成"文件可能已损坏"。只读连接不应设置 WAL。
+func TestOpenReadOnlyWithWALEnabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ro-wal.db")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("创建测试文件失败: %v", err)
+	}
+	// 以写模式建库，保持默认的 rollback journal
+	setup := NewStore()
+	info, err := setup.Open(path, false, false)
+	if err != nil {
+		t.Fatalf("建库失败: %v", err)
+	}
+	db, _ := setup.DB(info.ConnID)
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	setup.Close()
+
+	// 用户显式勾选只读 + WAL 开关开启
+	store := NewStore()
+	t.Cleanup(func() { store.Close() })
+	info, err = store.Open(path, true, true)
+	if err != nil {
+		t.Fatalf("开启 WAL 时只读打开不应失败: %v", err)
+	}
+	if !info.ReadOnly {
+		t.Errorf("应判定为只读连接: %+v", info)
+	}
+	db, _ = store.DB(info.ConnID)
+	var mode string
+	var tables int
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatalf("读取 journal_mode 失败: %v", err)
+	}
+	if mode != "delete" {
+		t.Errorf("只读连接不应改变日志模式，实际 %s", mode)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
+		t.Fatalf("只读连接应可查询: %v", err)
+	}
+	if tables != 1 {
+		t.Errorf("表数 = %d，期望 1", tables)
+	}
+
+	// 文件本身不可写（未勾选只读）时同理
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatalf("设为只读失败: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	store2 := NewStore()
+	t.Cleanup(func() { store2.Close() })
+	info2, err := store2.Open(path, true, false)
+	if err != nil {
+		t.Fatalf("文件不可写 + WAL 开关开启时不应打开失败: %v", err)
+	}
+	if !info2.ReadOnly {
+		t.Errorf("不可写文件应判定为只读连接: %+v", info2)
 	}
 }

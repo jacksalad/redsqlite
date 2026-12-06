@@ -22,11 +22,13 @@ const (
 
 // BuildAlter 生成单条 ALTER TABLE 语句。仅支持 SQLite 原生能力：
 // RENAME TABLE / RENAME COLUMN / ADD COLUMN / DROP COLUMN / DROP TABLE。
+// 被操作的表与列是数据库里已有的对象（可能经 SQL 页建出、名字含白名单以外的字符），
+// 只要求能安全引用；改名后的新名字与新增列走白名单。
 func BuildAlter(op domain.TableOp) (string, error) {
 	if len(op.Table) > maxIdentLen || len(op.NewName) > maxIdentLen || len(op.Column) > maxIdentLen {
 		return "", fmt.Errorf("名称过长")
 	}
-	table, err := identifier.ValidateAndQuote(op.Table)
+	table, err := identifier.QuoteExisting(op.Table)
 	if err != nil {
 		return "", fmt.Errorf("表名非法: %w", err)
 	}
@@ -43,7 +45,7 @@ func BuildAlter(op domain.TableOp) (string, error) {
 		if op.Column == "" || op.NewName == "" {
 			return "", fmt.Errorf("列名不能为空")
 		}
-		col, err := identifier.ValidateAndQuote(op.Column)
+		col, err := identifier.QuoteExisting(op.Column)
 		if err != nil {
 			return "", fmt.Errorf("列名非法: %w", err)
 		}
@@ -57,7 +59,7 @@ func BuildAlter(op domain.TableOp) (string, error) {
 		if op.Column == "" {
 			return "", fmt.Errorf("列名不能为空")
 		}
-		col, err := identifier.ValidateAndQuote(op.Column)
+		col, err := identifier.QuoteExisting(op.Column)
 		if err != nil {
 			return "", fmt.Errorf("列名非法: %w", err)
 		}
@@ -67,10 +69,10 @@ func BuildAlter(op domain.TableOp) (string, error) {
 		if op.ColumnSpec == nil {
 			return "", fmt.Errorf("缺少列定义")
 		}
-		if err := validateColumnSpec(*op.ColumnSpec, true); err != nil {
+		if err := validateColumnSpec(*op.ColumnSpec, true, nil); err != nil {
 			return "", err
 		}
-		def, err := renderColumnDef(*op.ColumnSpec, false)
+		def, err := renderColumnDef(*op.ColumnSpec, false, nil)
 		if err != nil {
 			return "", err
 		}
@@ -89,7 +91,7 @@ func BuildAlter(op domain.TableOp) (string, error) {
 // 复合主键与单列非 INTEGER 主键渲染为表级 PRIMARY KEY (...)（后者不是 rowid 别名）；
 // 外键渲染为表级 FOREIGN KEY 子句（V2.3）。
 func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
-	return buildCreateTable(spec, false)
+	return buildCreateTable(spec, false, nil)
 }
 
 // BuildCreateTableStrict 与 BuildCreateTable 相同，但附带 STRICT 表选项。
@@ -97,10 +99,18 @@ func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
 // 建表规格由前端绑定模型承载，不为此增加字段。STRICT 表的列类型限定为
 // INT/INTEGER/REAL/TEXT/BLOB/ANY，在生成 DDL 前校验。
 func BuildCreateTableStrict(spec domain.CreateTableSpec) (string, error) {
-	return buildCreateTable(spec, true)
+	return buildCreateTable(spec, true, nil)
 }
 
-func buildCreateTable(spec domain.CreateTableSpec, strict bool) (string, error) {
+// BuildCreateTableRebuild 生成表重建用的 CREATE TABLE（供 services/redesign 使用）：
+// existing 是重建前的列名集合，其中的名字是数据库里已有的（可能含白名单以外的字符），
+// 只要求能安全引用；新列名与改名后的列名仍是新建的名字，走白名单。
+// strict 为 true 时附带 STRICT 表选项（STRICT 表重建后必须仍是 STRICT）。
+func BuildCreateTableRebuild(spec domain.CreateTableSpec, strict bool, existing map[string]bool) (string, error) {
+	return buildCreateTable(spec, strict, existing)
+}
+
+func buildCreateTable(spec domain.CreateTableSpec, strict bool, existing map[string]bool) (string, error) {
 	if len(spec.Table) > maxIdentLen {
 		return "", fmt.Errorf("表名过长")
 	}
@@ -118,7 +128,7 @@ func buildCreateTable(spec domain.CreateTableSpec, strict bool) (string, error) 
 		if len(c.Name) > maxIdentLen {
 			return "", fmt.Errorf("字段名过长: %s", c.Name)
 		}
-		if err := validateColumnSpec(c, false); err != nil {
+		if err := validateColumnSpec(c, false, existing); err != nil {
 			return "", err
 		}
 		if strict && !isStrictType(c.Type) {
@@ -148,7 +158,7 @@ func buildCreateTable(spec domain.CreateTableSpec, strict bool) (string, error) 
 	singleIntPK := len(pkCols) == 1 && strings.EqualFold(strings.TrimSpace(pkCols[0].Type), "INTEGER")
 	defs := make([]string, 0, len(spec.Columns)+1+len(spec.ForeignKeys))
 	for _, c := range spec.Columns {
-		def, err := renderColumnDef(c, singleIntPK && c.PrimaryKey)
+		def, err := renderColumnDef(c, singleIntPK && c.PrimaryKey, existing)
 		if err != nil {
 			return "", err
 		}
@@ -157,7 +167,7 @@ func buildCreateTable(spec domain.CreateTableSpec, strict bool) (string, error) 
 	if len(pkCols) > 1 || (len(pkCols) == 1 && !singleIntPK) {
 		quoted := make([]string, len(pkCols))
 		for i, c := range pkCols {
-			quoted[i], _ = identifier.ValidateAndQuote(c.Name)
+			quoted[i], _ = quoteColumnName(c.Name, existing)
 		}
 		defs = append(defs, "PRIMARY KEY ("+strings.Join(quoted, ", ")+")")
 	}
@@ -191,12 +201,13 @@ func isStrictType(colType string) bool {
 	return false
 }
 
-// BuildCreateIndex 生成 CREATE INDEX 语句（V2.3）。
+// BuildCreateIndex 生成 CREATE INDEX 语句（V2.3）。表与列是已有对象，只要求能安全引用
+// （列是否属于该表由调用方按表结构校验）；索引名是新建的名字，走白名单。
 func BuildCreateIndex(spec domain.CreateIndexSpec) (string, error) {
 	if len(spec.Table) > maxIdentLen || len(spec.Name) > maxIdentLen {
 		return "", fmt.Errorf("名称过长")
 	}
-	table, err := identifier.ValidateAndQuote(spec.Table)
+	table, err := identifier.QuoteExisting(spec.Table)
 	if err != nil {
 		return "", fmt.Errorf("表名非法: %w", err)
 	}
@@ -216,7 +227,7 @@ func BuildCreateIndex(spec domain.CreateIndexSpec) (string, error) {
 		if len(col) > maxIdentLen {
 			return "", fmt.Errorf("列名过长")
 		}
-		q, err := identifier.ValidateAndQuote(col)
+		q, err := identifier.QuoteExisting(col)
 		if err != nil {
 			return "", fmt.Errorf("索引列非法: %w", err)
 		}
@@ -265,18 +276,15 @@ func renderForeignKey(fk domain.ForeignKeySpec, columnNames map[string]bool) (st
 	if !columnNames[fk.Column] {
 		return "", fmt.Errorf("外键引用的本表列 %q 未定义", fk.Column)
 	}
-	col, err := identifier.ValidateAndQuote(fk.Column)
-	if err != nil {
-		return "", fmt.Errorf("外键列非法: %w", err)
-	}
-	refTable, err := identifier.ValidateAndQuote(fk.RefTable)
+	col := identifier.Quote(fk.Column) // 已确认属于本表列，列名在前面校验过
+	refTable, err := identifier.QuoteExisting(fk.RefTable)
 	if err != nil {
 		return "", fmt.Errorf("外键引用表非法: %w", err)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "FOREIGN KEY (%s) REFERENCES %s", col, refTable)
 	if refCol := strings.TrimSpace(fk.RefColumn); refCol != "" {
-		q, err := identifier.ValidateAndQuote(refCol)
+		q, err := identifier.QuoteExisting(refCol)
 		if err != nil {
 			return "", fmt.Errorf("外键引用列非法: %w", err)
 		}
@@ -303,11 +311,7 @@ func renderCompositeForeignKey(fk domain.ForeignKeySpec, columnNames map[string]
 			if !columnNames[name] {
 				return "", fmt.Errorf("外键引用的本表列 %q 未定义", name)
 			}
-			q, err := identifier.ValidateAndQuote(name)
-			if err != nil {
-				return "", fmt.Errorf("外键列非法: %w", err)
-			}
-			quoted = append(quoted, q)
+			quoted = append(quoted, identifier.Quote(name)) // 本表列，列名在建表时校验过
 		}
 		return strings.Join(quoted, ", "), nil
 	}
@@ -315,7 +319,7 @@ func renderCompositeForeignKey(fk domain.ForeignKeySpec, columnNames map[string]
 	if err != nil {
 		return "", err
 	}
-	refTable, err := identifier.ValidateAndQuote(fk.RefTable)
+	refTable, err := identifier.QuoteExisting(fk.RefTable)
 	if err != nil {
 		return "", fmt.Errorf("外键引用表非法: %w", err)
 	}
@@ -334,18 +338,26 @@ func renderCompositeForeignKey(fk domain.ForeignKeySpec, columnNames map[string]
 	return b.String(), nil
 }
 
-// quoteRefColumns 校验并引用被引用列清单（不要求在 columnNames 中，
-// 它们属于父表）。
+// quoteRefColumns 引用被引用列清单（不要求在 columnNames 中，它们属于已存在的父表）。
 func quoteRefColumns(names []string) (string, error) {
 	quoted := make([]string, 0, len(names))
 	for _, name := range names {
-		q, err := identifier.ValidateAndQuote(name)
+		q, err := identifier.QuoteExisting(name)
 		if err != nil {
 			return "", fmt.Errorf("外键引用列非法: %w", err)
 		}
 		quoted = append(quoted, q)
 	}
 	return strings.Join(quoted, ", "), nil
+}
+
+// quoteColumnName 引用列名：existing 里的名字是数据库里已有的（表重建时保留下来的列），
+// 只要求能安全引用；其余是新建的名字，走白名单。
+func quoteColumnName(name string, existing map[string]bool) (string, error) {
+	if existing[name] {
+		return identifier.QuoteExisting(name)
+	}
+	return identifier.ValidateAndQuote(name)
 }
 
 // appendFKActions 追加 ON DELETE / ON UPDATE 子句（动作白名单校验）。
@@ -369,12 +381,12 @@ func appendFKActions(b *strings.Builder, fk domain.ForeignKeySpec) error {
 
 // validateColumnSpec 校验列定义。forAddColumn=true 时附加 SQLite
 // 对 ALTER TABLE ADD COLUMN 的限制（无 PK/UNIQUE、无常量以外默认值、
-// NOT NULL 必须有非 NULL 默认）。
-func validateColumnSpec(c domain.ColumnSpec, forAddColumn bool) error {
+// NOT NULL 必须有非 NULL 默认）。existing 的含义见 quoteColumnName。
+func validateColumnSpec(c domain.ColumnSpec, forAddColumn bool, existing map[string]bool) error {
 	if strings.TrimSpace(c.Name) == "" {
 		return fmt.Errorf("字段名不能为空")
 	}
-	if err := identifier.Validate(c.Name); err != nil {
+	if _, err := quoteColumnName(c.Name, existing); err != nil {
 		return fmt.Errorf("字段名 %q 非法: %w", c.Name, err)
 	}
 	if err := validateTypeName(c.Type); err != nil {
@@ -427,8 +439,8 @@ func validateColumnSpec(c domain.ColumnSpec, forAddColumn bool) error {
 // renderColumnDef 渲染单个列定义。columnPK=true 时输出列级
 // PRIMARY KEY [AUTOINCREMENT]（仅限单 INTEGER 主键场景）；
 // 生成列输出 GENERATED ALWAYS AS (expr) [STORED]。
-func renderColumnDef(c domain.ColumnSpec, columnPK bool) (string, error) {
-	name, err := identifier.ValidateAndQuote(c.Name)
+func renderColumnDef(c domain.ColumnSpec, columnPK bool, existing map[string]bool) (string, error) {
+	name, err := quoteColumnName(c.Name, existing)
 	if err != nil {
 		return "", err
 	}

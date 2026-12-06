@@ -429,11 +429,40 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		fkSpecs = append(fkSpecs, fk)
 	}
 
-	// 临时表名（碰撞时加后缀）
-	tempName := redesignTempPrefix + rd.Table
-	if len(tempName) > 100 {
-		tempName = tempName[:100]
+	// 被其他表的外键引用的列不能改名/删除，隐式引用主键的外键要求主键不变——否则引用方
+	// 失配，只能等提交前的外键检查报出 SQLite 原始的 foreign key mismatch
+	referencing, err := b.schema.ForeignKeysReferencing(rd.Table, "")
+	if err != nil {
+		return domain.RedesignPreview{}, plan, err
 	}
+	for _, ref := range referencing {
+		if ref.ToCol == "" {
+			// 引用父表主键（未写明被引用列）：主键变了，引用就指向别的列或失配
+			if len(pkCols) == 0 || pkChanged(cols, rd) {
+				return blocked(fmt.Sprintf("表 %q 的外键引用了本表主键，重设计不能改变主键（请先在 SQL 页处理该外键）", ref.FromTable))
+			}
+			continue
+		}
+		if _, isRenamed := renamed[ref.ToCol]; isRenamed || dropped[ref.ToCol] {
+			return blocked(fmt.Sprintf("列 %q 被表 %q 的外键引用，不能改名或删除（请先在 SQL 页处理该外键）", ref.ToCol, ref.FromTable))
+		}
+	}
+
+	// 提交前的外键校验范围：PRAGMA foreign_key_check(表) 只查该表上定义的外键，不查"别的表
+	// 引用我"的一侧，所以范围 = 重建表自身 + 引用了它的表。库里别处早已存在的违例（关闭
+	// 外键开关期间写入的历史数据）与本次重建无关，不再阻断重建，也免去大库的全库扫描
+	plan.CheckTables = []string{finalTable}
+	for _, ref := range referencing {
+		// 自引用的外键随重建表一并覆盖，无需单列
+		if ref.FromTable != rd.Table && !slices.Contains(plan.CheckTables, ref.FromTable) {
+			plan.CheckTables = append(plan.CheckTables, ref.FromTable)
+		}
+	}
+
+	// 临时表名由已有表名派生（碰撞时加后缀）：已有表名可能含白名单以外的字符或多字节
+	// 字符，替换成 _ 并按字符边界截断——临时表名是新建的名字，仍要过白名单
+	tempBase := identifier.Clip(redesignTempPrefix+identifier.Sanitize(rd.Table), 90)
+	tempName := tempBase
 	for i := 2; ; i++ {
 		exists, err := b.schema.NameExists(tempName)
 		if err != nil {
@@ -442,22 +471,18 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		if !exists {
 			break
 		}
-		tempName = fmt.Sprintf("%s_%d", redesignTempPrefix+rd.Table[:min(90, len(rd.Table))], i)
+		tempName = fmt.Sprintf("%s_%d", tempBase, i)
 	}
 
 	// STRICT 表必须重建成 STRICT（否则被悄悄放宽成普通表）；非法列类型由 schemadsl 拒绝
 	createSpec := domain.CreateTableSpec{
 		Table: tempName, Columns: specCols, ForeignKeys: fkSpecs, WithoutRowid: withoutRowid,
 	}
-	createSQL, err := schemadsl.BuildCreateTable(createSpec)
+	// 保留下来的列名是已有的名字（可能含白名单以外的字符），只要求能安全引用；
+	// 新列名与改名后的列名仍走白名单
+	createSQL, err := schemadsl.BuildCreateTableRebuild(createSpec, meta.Strict, existing)
 	if err != nil {
 		return blocked(err.Error())
-	}
-	if meta.Strict {
-		createSQL, err = schemadsl.BuildCreateTableStrict(createSpec)
-		if err != nil {
-			return blocked(err.Error())
-		}
 	}
 
 	// ---------- 拷数据 ----------
@@ -466,15 +491,26 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		if rc.Drop || rc.Name == "" {
 			continue
 		}
-		qNew, err1 := identifier.ValidateAndQuote(nameOr(rc.NewName, rc.Name))
-		qOld, err2 := identifier.ValidateAndQuote(rc.Name)
+		qNew, err1 := quoteRedesignColumn(rc)
+		qOld, err2 := identifier.QuoteExisting(rc.Name)
 		if err1 != nil || err2 != nil {
 			return blocked("列名非法")
 		}
 		insertCols = append(insertCols, qNew)
 		selectCols = append(selectCols, qOld)
 	}
-	tableQ, err := identifier.ValidateAndQuote(rd.Table)
+	// rowid 表的隐式 rowid 原样保留：不显式拷贝的话 SQLite 会按拷贝顺序重新编号，
+	// 而这类表正是靠 rowid 定位行（不变量 4），外部按 rowid 记下的引用会全部错位。
+	// 新设计带 INTEGER PRIMARY KEY（rowid 别名）时 rowid 由该列的值决定，无从保留；
+	// 列名占用了 rowid/_rowid_/oid 时这些名字指向的是普通列，也不能拿来拷贝
+	keepRowid := !withoutRowid &&
+		!(len(pkCols) == 1 && strings.EqualFold(strings.TrimSpace(pkCols[0].Type), "INTEGER")) &&
+		!hasRowidName(cols, finalNames)
+	if keepRowid {
+		insertCols = append([]string{"rowid"}, insertCols...)
+		selectCols = append([]string{"rowid"}, selectCols...)
+	}
+	tableQ, err := identifier.QuoteExisting(rd.Table)
 	if err != nil {
 		return blocked("表名非法")
 	}
@@ -507,7 +543,11 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		plan.Pre = append(plan.Pre, copySQL)
 	}
 
-	finalQ, err := identifier.ValidateAndQuote(finalTable)
+	quoteFinalTable := identifier.QuoteExisting // 未改名：已有名字
+	if finalTable != rd.Table {
+		quoteFinalTable = identifier.ValidateAndQuote // 改名：新建的名字
+	}
+	finalQ, err := quoteFinalTable(finalTable)
 	if err != nil {
 		return blocked("目标表名非法")
 	}
@@ -705,10 +745,8 @@ func indexColumnList(idx repository.IndexFull, renamed map[string]string, finalN
 		if !finalNames[mapped] {
 			return "", false
 		}
-		q, err := identifier.ValidateAndQuote(mapped)
-		if err != nil {
-			return "", false
-		}
+		// mapped 已确认属于重建后的列（新列名/改名后的列名在拷数据阶段校验过）
+		q := identifier.Quote(mapped)
 		// BINARY 是默认排序规则，只有非默认的才显式写出
 		if coll := idx.ColColls[i]; coll != "" && !strings.EqualFold(coll, "BINARY") {
 			qColl, err := identifier.ValidateAndQuote(coll)
@@ -871,12 +909,44 @@ func isWordByte(c byte) bool {
 }
 
 func uniqueIndexName(table string, cols []string) string {
-	base := "uq_" + table + "_" + strings.Join(cols, "_")
-	base = strings.ReplaceAll(base, " ", "_")
-	if len(base) > 60 {
-		base = base[:60]
+	// 索引名是新建的名字：由已有表名/列名派生时要替换白名单以外的字符，
+	// 并按字符边界截断（多字节名字按字节截断会切出半个字符）
+	base := "uq_" + identifier.Sanitize(table) + "_" + identifier.Sanitize(strings.Join(cols, "_"))
+	return identifier.Clip(strings.ReplaceAll(base, " ", "_"), 60)
+}
+
+// quoteRedesignColumn 引用列在重建后的名字：新增列与改名后的列名是新建的名字，走白名单；
+// 没改名的列是已有的名字，只要求能安全引用。
+func quoteRedesignColumn(rc domain.RedesignColumn) (string, error) {
+	name := nameOr(rc.NewName, rc.Name)
+	if rc.Name == "" || (rc.NewName != "" && rc.NewName != rc.Name) {
+		return identifier.ValidateAndQuote(name)
 	}
-	return base
+	return identifier.QuoteExisting(name)
+}
+
+// hasRowidName 判断旧列或新列名是否占用了 SQLite 给隐式 rowid 保留的名字
+// （rowid / _rowid_ / oid，不区分大小写）——此时这些名字解析到普通列，
+// 不能拿来读写隐式 rowid。
+func hasRowidName(cols []domain.ColumnInfo, names map[string]bool) bool {
+	isRowidName := func(name string) bool {
+		switch strings.ToLower(name) {
+		case "rowid", "_rowid_", "oid":
+			return true
+		}
+		return false
+	}
+	for _, c := range cols {
+		if isRowidName(c.Name) {
+			return true
+		}
+	}
+	for name := range names {
+		if isRowidName(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func pkChanged(cols []domain.ColumnInfo, rd domain.TableRedesign) bool {

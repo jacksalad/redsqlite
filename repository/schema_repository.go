@@ -24,6 +24,18 @@ func NewSchemaRepository(store *Store, connID string) *SchemaRepository {
 	return &SchemaRepository{store: store, connID: connID}
 }
 
+// ctx 返回随连接关闭而取消的基础 context。结构元数据查询都是短语句，不需要按请求取消，
+// 但必须带上它：连接关闭后，正在等锁（busy_timeout 最长 5 秒）或扫描的查询要立即中断，
+// 否则底层连接要等语句自己结束才释放，文件句柄在这期间一直被占着。
+// 数据读写类方法沿用调用方显式传入的 ctx（服务层取的也是同一个）。
+func (r *SchemaRepository) ctx() context.Context {
+	ctx, err := r.store.Context(r.connID)
+	if err != nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // GetSchema 返回表、视图、索引列表。
 func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	db, err := r.store.DB(r.connID)
@@ -32,7 +44,7 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	}
 
 	tables := []domain.TableInfo{}
-	rows, err := db.Query(`
+	rows, err := db.QueryContext(r.ctx(), `
 		SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
 		ORDER BY name`)
@@ -53,7 +65,7 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	}
 
 	views := []domain.ViewInfo{}
-	rows, err = db.Query(`
+	rows, err = db.QueryContext(r.ctx(), `
 		SELECT name, COALESCE(sql, '') FROM sqlite_master
 		WHERE type = 'view' AND name NOT LIKE 'sqlite_%'
 		ORDER BY name`)
@@ -74,7 +86,7 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	}
 
 	indexes := []domain.IndexInfo{}
-	rows, err = db.Query(`
+	rows, err = db.QueryContext(r.ctx(), `
 		SELECT name, tbl_name, COALESCE(sql, '')
 		FROM sqlite_master
 		WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
@@ -96,7 +108,7 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	}
 
 	triggers := []domain.TriggerInfo{}
-	rows, err = db.Query(`
+	rows, err = db.QueryContext(r.ctx(), `
 		SELECT name, tbl_name, COALESCE(sql, '')
 		FROM sqlite_master
 		WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%'
@@ -126,12 +138,12 @@ func (r *SchemaRepository) GetTableColumns(table string) ([]domain.ColumnInfo, e
 	if err != nil {
 		return nil, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
 
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA table_info(%s)", quoted))
 	if err != nil {
 		return nil, fmt.Errorf("查询表结构失败: %w", err)
 	}
@@ -168,7 +180,7 @@ func (r *SchemaRepository) GetObjectSQL(name string) (string, error) {
 		return "", err
 	}
 	var ddl sql.NullString
-	err = db.QueryRow(`
+	err = db.QueryRowContext(r.ctx(), `
 		SELECT sql FROM sqlite_master
 		WHERE name = ? AND name NOT LIKE 'sqlite_%'`, name).Scan(&ddl)
 	if err == sql.ErrNoRows {
@@ -187,7 +199,7 @@ func (r *SchemaRepository) IsView(name string) (bool, error) {
 		return false, err
 	}
 	var typ string
-	err = db.QueryRow(`SELECT type FROM sqlite_master WHERE name = ?`, name).Scan(&typ)
+	err = db.QueryRowContext(r.ctx(), `SELECT type FROM sqlite_master WHERE name = ?`, name).Scan(&typ)
 	if err == sql.ErrNoRows {
 		return false, fmt.Errorf("对象 %q 不存在", name)
 	}
@@ -203,12 +215,12 @@ func (r *SchemaRepository) GetTableIndexes(table string) ([]domain.IndexInfo, er
 	if err != nil {
 		return nil, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
 
-	rows, err := db.Query(fmt.Sprintf("PRAGMA index_list(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA index_list(%s)", quoted))
 	if err != nil {
 		return nil, fmt.Errorf("查询索引失败: %w", err)
 	}
@@ -232,11 +244,11 @@ func (r *SchemaRepository) GetTableIndexes(table string) ([]domain.IndexInfo, er
 
 	// 补充索引列与定义
 	for i := range idxNames {
-		idxQuoted, err := identifier.ValidateAndQuote(idxNames[i].Name)
+		idxQuoted, err := identifier.QuoteExisting(idxNames[i].Name)
 		if err != nil {
 			continue
 		}
-		colRows, err := db.Query(fmt.Sprintf("PRAGMA index_info(%s)", idxQuoted))
+		colRows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA index_info(%s)", idxQuoted))
 		if err != nil {
 			continue
 		}
@@ -260,11 +272,11 @@ func (r *SchemaRepository) HasRowidColumn(table string) bool {
 	if err != nil {
 		return false
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return false
 	}
-	rows, err := db.Query(fmt.Sprintf("SELECT rowid FROM %s LIMIT 1", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("SELECT rowid FROM %s LIMIT 1", quoted))
 	if err != nil {
 		return false
 	}
@@ -284,11 +296,11 @@ func (r *SchemaRepository) GetTableMeta(table string) (TableMeta, error) {
 	if err != nil {
 		return TableMeta{}, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return TableMeta{}, fmt.Errorf("表名非法: %w", err)
 	}
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_list(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA table_list(%s)", quoted))
 	if err != nil {
 		return TableMeta{}, fmt.Errorf("查询表类别失败: %w", err)
 	}
@@ -328,12 +340,12 @@ func (r *SchemaRepository) GetTableIndexesFull(table string) ([]IndexFull, error
 	if err != nil {
 		return nil, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
 
-	rows, err := db.Query(fmt.Sprintf("PRAGMA index_list(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA index_list(%s)", quoted))
 	if err != nil {
 		return nil, fmt.Errorf("查询索引失败: %w", err)
 	}
@@ -365,13 +377,13 @@ func (r *SchemaRepository) GetTableIndexesFull(table string) ([]IndexFull, error
 		coll  string
 	}
 	for i := range out {
-		_ = db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name = ?`, out[i].Name).
+		_ = db.QueryRowContext(r.ctx(), `SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name = ?`, out[i].Name).
 			Scan(&out[i].SQL)
-		q, err := identifier.ValidateAndQuote(out[i].Name)
+		q, err := identifier.QuoteExisting(out[i].Name)
 		if err != nil {
 			continue
 		}
-		infoRows, err := db.Query(fmt.Sprintf("PRAGMA index_xinfo(%s)", q))
+		infoRows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA index_xinfo(%s)", q))
 		if err != nil {
 			continue
 		}
@@ -407,7 +419,7 @@ func (r *SchemaRepository) TableTriggers(table string) ([]domain.TriggerInfo, er
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT name, tbl_name, COALESCE(sql,'') FROM sqlite_master
+	rows, err := db.QueryContext(r.ctx(), `SELECT name, tbl_name, COALESCE(sql,'') FROM sqlite_master
 		WHERE type = 'trigger' AND tbl_name = ?`, table)
 	if err != nil {
 		return nil, fmt.Errorf("查询触发器失败: %w", err)
@@ -430,11 +442,11 @@ func (r *SchemaRepository) HasGeneratedColumns(table string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return false, fmt.Errorf("表名非法: %w", err)
 	}
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_xinfo(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA table_xinfo(%s)", quoted))
 	if err != nil {
 		return false, fmt.Errorf("查询表结构失败: %w", err)
 	}
@@ -461,11 +473,11 @@ func (r *SchemaRepository) InsertableColumns(table string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_xinfo(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA table_xinfo(%s)", quoted))
 	if err != nil {
 		return nil, fmt.Errorf("查询表结构失败: %w", err)
 	}
@@ -497,7 +509,7 @@ func (r *SchemaRepository) SetForeignKeys(on bool) error {
 	if on {
 		value = 1
 	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA foreign_keys(%d)", value)); err != nil {
+	if _, err := db.ExecContext(r.ctx(), fmt.Sprintf("PRAGMA foreign_keys(%d)", value)); err != nil {
 		return fmt.Errorf("切换外键约束失败: %w", err)
 	}
 	return nil
@@ -510,7 +522,7 @@ func (r *SchemaRepository) ForeignKeysEnabled() bool {
 		return false
 	}
 	var v int
-	if err := db.QueryRow(`PRAGMA foreign_keys`).Scan(&v); err != nil {
+	if err := db.QueryRowContext(r.ctx(), `PRAGMA foreign_keys`).Scan(&v); err != nil {
 		return false
 	}
 	return v == 1
@@ -527,11 +539,14 @@ type RedesignCopyStep struct {
 }
 
 // RedesignPlan 表重建执行计划：Pre（建表）→ Copy（拷数据，可分块）→
-// Post（删旧表/改名/重建索引触发器）。
+// Post（删旧表/改名/重建索引触发器）。CheckTables 是提交前外键校验的范围：
+// PRAGMA foreign_key_check(表) 只查该表上定义的外键（子表一侧），服务层要把
+// 重建表与引用了它的表都列入；为空时退回全库检查。
 type RedesignPlan struct {
-	Pre  []string
-	Copy *RedesignCopyStep
-	Post []string
+	Pre         []string
+	Copy        *RedesignCopyStep
+	Post        []string
+	CheckTables []string
 }
 
 // redesignChunkMin/Max 分块行数边界：实际块大小按 total/200 自适应
@@ -582,7 +597,7 @@ func (r *SchemaRepository) ExecRedesignPlan(ctx context.Context, plan RedesignPl
 		return err
 	}
 
-	if err := r.checkForeignKeys(ctx, tx); err != nil {
+	if err := r.checkForeignKeys(ctx, tx, plan.CheckTables); err != nil {
 		return err
 	}
 
@@ -593,29 +608,51 @@ func (r *SchemaRepository) ExecRedesignPlan(ctx context.Context, plan RedesignPl
 // 重建期间 foreign_keys 已被关闭（PRAGMA 在事务内是 no-op，只能事务外切），
 // 这次检查是提交前的唯一防线：查询或读取本身失败也必须返回错误阻断提交，
 // 而不是跳过校验放行可能含脏外键数据的事务。
-func (r *SchemaRepository) checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
-	if err != nil {
-		return fmt.Errorf("外键检查执行失败（已回滚）: %w", err)
-	}
-	defer rows.Close()
+// tables 为空时查全库；否则逐表检查（每条 PRAGMA 的 rows 在下一条之前关闭，
+// 单连接下不留悬空游标）。全库扫描会把与本次重建无关的历史违例一并拦下，
+// 所以表重建只查受影响的表，见 RedesignPlan.CheckTables。
+func (r *SchemaRepository) checkForeignKeys(ctx context.Context, tx *sql.Tx, tables []string) error {
 	violations := 0
 	sample := ""
-	for rows.Next() {
-		var tbl string
-		var rowid any
-		var refTable string
-		var fkid int
-		if err := rows.Scan(&tbl, &rowid, &refTable, &fkid); err != nil {
+	count := func(stmt string) error {
+		rows, err := tx.QueryContext(ctx, stmt)
+		if err != nil {
+			return fmt.Errorf("外键检查执行失败（已回滚）: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tbl string
+			var rowid any
+			var refTable string
+			var fkid int
+			if err := rows.Scan(&tbl, &rowid, &refTable, &fkid); err != nil {
+				return fmt.Errorf("外键检查读取失败（已回滚）: %w", err)
+			}
+			violations++
+			if sample == "" {
+				sample = fmt.Sprintf("%s 行 %v -> %s", tbl, rowid, refTable)
+			}
+		}
+		if err := rows.Err(); err != nil {
 			return fmt.Errorf("外键检查读取失败（已回滚）: %w", err)
 		}
-		violations++
-		if sample == "" {
-			sample = fmt.Sprintf("%s 行 %v -> %s", tbl, rowid, refTable)
-		}
+		return nil
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("外键检查读取失败（已回滚）: %w", err)
+
+	if len(tables) == 0 {
+		if err := count(`PRAGMA foreign_key_check`); err != nil {
+			return err
+		}
+	} else {
+		for _, table := range tables {
+			quoted, err := identifier.QuoteExisting(table)
+			if err != nil {
+				return fmt.Errorf("外键检查执行失败（已回滚）: %w", err)
+			}
+			if err := count("PRAGMA foreign_key_check(" + quoted + ")"); err != nil {
+				return err
+			}
+		}
 	}
 	if violations > 0 {
 		return fmt.Errorf("外键检查未通过（%d 处违例，首例：%s），已回滚", violations, sample)
@@ -737,11 +774,11 @@ func (r *SchemaRepository) GetTableForeignKeys(table string) ([]domain.ForeignKe
 	if err != nil {
 		return nil, err
 	}
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
-	rows, err := db.Query(fmt.Sprintf("PRAGMA foreign_key_list(%s)", quoted))
+	rows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA foreign_key_list(%s)", quoted))
 	if err != nil {
 		return nil, fmt.Errorf("查询外键失败: %w", err)
 	}
@@ -768,7 +805,7 @@ func (r *SchemaRepository) CompletionSchema() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT name FROM sqlite_master
+	rows, err := db.QueryContext(r.ctx(), `SELECT name FROM sqlite_master
 		WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("查询对象列表失败: %w", err)
@@ -789,11 +826,11 @@ func (r *SchemaRepository) CompletionSchema() (map[string][]string, error) {
 
 	out := make(map[string][]string, len(names))
 	for _, name := range names {
-		quoted, err := identifier.ValidateAndQuote(name)
+		quoted, err := identifier.QuoteExisting(name)
 		if err != nil {
 			continue
 		}
-		colRows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", quoted))
+		colRows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA table_info(%s)", quoted))
 		if err != nil {
 			continue
 		}
@@ -819,7 +856,7 @@ func (r *SchemaRepository) Exec(sqlText string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := db.Exec(sqlText); err != nil {
+	if _, err := db.ExecContext(r.ctx(), sqlText); err != nil {
 		return err
 	}
 	return nil
@@ -833,7 +870,7 @@ func (r *SchemaRepository) ObjectType(name string) (string, error) {
 		return "", err
 	}
 	var typ string
-	err = db.QueryRow(`SELECT type FROM sqlite_master WHERE name = ?`, name).Scan(&typ)
+	err = db.QueryRowContext(r.ctx(), `SELECT type FROM sqlite_master WHERE name = ?`, name).Scan(&typ)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -868,11 +905,11 @@ func (r *SchemaRepository) ForeignKeysReferencing(table, column string) ([]Forei
 	if err != nil {
 		return nil, err
 	}
-	if err := identifier.Validate(table); err != nil {
+	if err := identifier.ValidateExisting(table); err != nil {
 		return nil, fmt.Errorf("表名非法: %w", err)
 	}
 
-	rows, err := db.Query(`SELECT name FROM sqlite_master
+	rows, err := db.QueryContext(r.ctx(), `SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("查询表列表失败: %w", err)
@@ -893,11 +930,11 @@ func (r *SchemaRepository) ForeignKeysReferencing(table, column string) ([]Forei
 
 	var refs []ForeignKeyRef
 	for _, tbl := range tables {
-		qtbl, err := identifier.ValidateAndQuote(tbl)
+		qtbl, err := identifier.QuoteExisting(tbl)
 		if err != nil {
 			continue
 		}
-		fkRows, err := db.Query(fmt.Sprintf("PRAGMA foreign_key_list(%s)", qtbl))
+		fkRows, err := db.QueryContext(r.ctx(), fmt.Sprintf("PRAGMA foreign_key_list(%s)", qtbl))
 		if err != nil {
 			continue
 		}
@@ -916,14 +953,15 @@ func (r *SchemaRepository) ForeignKeysReferencing(table, column string) ([]Forei
 				ToTable:   toTable,
 				ToCol:     toCol.String,
 			}
+			// SQLite 的标识符比较不区分大小写：子表 DDL 里写 REFERENCES Users 一样引用 users
 			if column == "" {
-				if toTable == table {
+				if strings.EqualFold(toTable, table) {
 					refs = append(refs, ref)
 				}
 				continue
 			}
 			// 列级：父表方向（其他表引用 table.column）与子表方向（本表以 column 为外键列）
-			if toTable == table && (toCol.String == column || !toCol.Valid) {
+			if strings.EqualFold(toTable, table) && (toCol.String == column || !toCol.Valid) {
 				refs = append(refs, ref)
 			} else if tbl == table && fromCol.String == column {
 				refs = append(refs, ref)
@@ -941,7 +979,7 @@ func (r *SchemaRepository) ObjectsReferencing(name string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT name, type, COALESCE(sql, '') FROM sqlite_master
+	rows, err := db.QueryContext(r.ctx(), `SELECT name, type, COALESCE(sql, '') FROM sqlite_master
 		WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		return nil, fmt.Errorf("查询对象定义失败: %w", err)

@@ -56,6 +56,7 @@ func (r *QueryRepository) Execute(ctx context.Context, sqlText string, maxRows i
 		}
 		scanned.ElapsedMs = sinceMs(start)
 		scanned.IsQuery = true
+		markReturningWrites(normalized, &scanned)
 		return scanned, nil
 	}
 
@@ -71,6 +72,15 @@ func (r *QueryRepository) Execute(ctx context.Context, sqlText string, maxRows i
 		ElapsedMs:    sinceMs(start),
 		IsQuery:      false,
 	}, nil
+}
+
+// markReturningWrites 带 RETURNING 的写入（INSERT/UPDATE/DELETE/REPLACE … RETURNING）按查询
+// 执行以取回返回行，同时把写入行数填进 RowsAffected：每影响一行返回一行，所以返回行数
+// 就是写入行数（结果被行数上限截断时只是下界）。前端据此把结果同时当作写入处理（刷新）。
+func markReturningWrites(stmt string, result *domain.QueryResult) {
+	if sqliteutil.IsWriteReturning(stmt) {
+		result.RowsAffected = int64(len(result.Rows))
+	}
 }
 
 // ExecuteBatch 在单个事务中逐条执行多条语句（V1.2 多语句执行）。
@@ -118,6 +128,7 @@ func (r *QueryRepository) ExecuteBatch(ctx context.Context, statements []string,
 				if qerr == nil {
 					scanned.ElapsedMs = sinceMs(stmtStart)
 					scanned.IsQuery = true
+					markReturningWrites(stmt, &scanned)
 					item.Result = &scanned
 				}
 			}

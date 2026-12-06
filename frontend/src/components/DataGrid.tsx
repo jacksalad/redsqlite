@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { CellValue } from "../types";
+import { isBlobMarker, type CellValue } from "../types";
+import { parseCellValue } from "../utils/cellInput";
 import { CellView } from "./CellView";
 
 export interface GridSort {
@@ -42,27 +43,18 @@ interface DataGridProps {
   emptyText?: string;
 }
 
-function parseEditedText(text: string, setNull: boolean): CellValue {
-  if (setNull) return null;
-  if (/^-?\d+$/.test(text)) {
-    const n = Number.parseInt(text, 10);
-    // 超出安全整数范围的整数以字符串回传，由 SQLite 亲和性/后端还原，
-    // 避免 JS Number 丢精度（V3.0）
-    return Number.isSafeInteger(n) ? n : text;
-  }
-  if (/^-?\d+\.\d+([eE][+-]?\d+)?$/.test(text)) return Number.parseFloat(text);
-  return text;
-}
-
-/** 编辑态单元格：Enter 提交、Esc 取消、NULL 开关。 */
+/** 编辑态单元格：Enter 提交、Esc 取消、NULL 开关。columnType 是列的声明类型，
+ * 决定输入是否按数字回传（TEXT 列原样，见 utils/cellInput）。 */
 function EditCell({
   initial,
   setNullInitial,
+  columnType,
   onCommit,
   onCancel,
 }: {
   initial: string;
   setNullInitial: boolean;
+  columnType?: string;
   onCommit: (value: CellValue) => void;
   onCancel: () => void;
 }) {
@@ -75,7 +67,7 @@ function EditCell({
     inputRef.current?.select();
   }, []);
 
-  const commit = () => onCommit(parseEditedText(text, isNull));
+  const commit = () => onCommit(parseCellValue(text, columnType, isNull));
 
   return (
     <div className="cell-editor">
@@ -279,12 +271,16 @@ export function DataGrid({
                     editing.column === column;
                   const canEdit =
                     editable && (isColumnEditable ? isColumnEditable(column) : true);
+                  // BLOB 不能行内编辑：输入框里是 Base64 文本，回车提交会把 BLOB 替换成文本。
+                  // 双击直接打开查看器（查看 / 另存 / 从文件替换）
+                  const isBlob = isBlobMarker(cell);
                   if (isEditing) {
                     return (
                       <td key={column + c} className="editing">
                         <EditCell
                           initial={cellToText(cell)}
                           setNullInitial={cell === null}
+                          columnType={columnTypes?.[c]}
                           onCommit={(value) => onCommitEdit?.(rowKey, column, value)}
                           onCancel={() => onCancelEdit?.()}
                         />
@@ -296,9 +292,13 @@ export function DataGrid({
                       key={column + c}
                       className={canEdit ? "editable" : ""}
                       onDoubleClick={() => {
+                        if (isBlob) {
+                          onOpenBlob?.(rowKey, column);
+                          return;
+                        }
                         if (canEdit && onBeginEdit) onBeginEdit(rowKey, column);
                       }}
-                      title={canEdit ? "双击编辑" : undefined}
+                      title={isBlob ? "双击查看 BLOB" : canEdit ? "双击编辑" : undefined}
                     >
                       <CellView
                         value={cell}

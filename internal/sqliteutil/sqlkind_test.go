@@ -43,6 +43,10 @@ func TestClassify(t *testing.T) {
 		{"WITH c AS (SELECT 1) REPLACE INTO t VALUES (1)", KindExec},
 		{"WITH a AS (SELECT 1), b AS (SELECT 2) DELETE FROM t", KindExec},
 		{"WITH c AS (SELECT 1) VALUES (1)", KindQuery},
+		// 写入语句带 RETURNING 时有结果集返回：执行上要走查询路径
+		{"INSERT INTO t VALUES (1) RETURNING id", KindQuery},
+		{"WITH c AS (SELECT 1) UPDATE t SET a = 1 RETURNING *", KindQuery},
+		{"DELETE FROM t WHERE id = 1", KindExec},
 		// 子查询里的 WITH 不是语句级 CTE
 		{"SELECT * FROM (WITH z AS (SELECT 1) SELECT * FROM z)", KindQuery},
 		// CTE 括号不闭合：语句无效
@@ -149,6 +153,37 @@ func TestAnalyzeDangerous(t *testing.T) {
 		}
 		if c.contains != "" && !strings.Contains(rep.Reason, c.contains) {
 			t.Errorf("AnalyzeDangerous(%q) 原因 %q 应包含 %q", c.in, rep.Reason, c.contains)
+		}
+	}
+}
+
+// 写入语句（INSERT/UPDATE/DELETE/REPLACE，可带 WITH 前缀）带顶层 RETURNING 子句时，
+// 既改数据又返回行：必须识别出来，按查询执行才能取回返回行。
+func TestIsWriteReturning(t *testing.T) {
+	yes := []string{
+		"INSERT INTO t (a) VALUES (1) RETURNING id, a",
+		"insert into t values (1) returning *",
+		"UPDATE t SET a = 1 WHERE id = 2 RETURNING *",
+		"DELETE FROM t WHERE id = 3 RETURNING id",
+		"REPLACE INTO t VALUES (1) RETURNING *",
+		"WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c RETURNING id",
+		"INSERT INTO t (a) VALUES (1) -- 注释\nRETURNING id",
+	}
+	no := []string{
+		"INSERT INTO t (a) VALUES (1)",
+		"SELECT * FROM t",
+		"INSERT INTO t (a) SELECT 'RETURNING'", // 字符串字面量里的关键字
+		`INSERT INTO t ("returning") VALUES (1)`,
+		"SELECT returning FROM t", // 普通查询里恰好叫 returning 的列
+	}
+	for _, sql := range yes {
+		if !IsWriteReturning(sql) {
+			t.Errorf("IsWriteReturning(%q) = false，期望 true", sql)
+		}
+	}
+	for _, sql := range no {
+		if IsWriteReturning(sql) {
+			t.Errorf("IsWriteReturning(%q) = true，期望 false", sql)
 		}
 	}
 }

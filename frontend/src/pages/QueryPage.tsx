@@ -126,7 +126,8 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
         const res = await api.executeSql(connId, text);
         setResult(res);
         saveHistoryEntry({ sql: text, at: startedAt, ok: true });
-        if (!res.isQuery) {
+        if (!res.isQuery || returningWrites(res)) {
+          // 写入后刷新结构树；带 RETURNING 的写入按查询返回结果，但同样改了数据
           void refreshSchema(connId);
         }
       }
@@ -216,6 +217,11 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
     }
     if (!result.isQuery) {
       toastError("只有查询结果可以导出");
+      return;
+    }
+    // 导出是重放 SQL：带 RETURNING 的写入重放一遍就再写一遍数据（后端同样会拒绝）
+    if (returningWrites(result)) {
+      toastError("带 RETURNING 的写入语句不能导出（重放会再次修改数据）；如需保存返回的行请直接查询表");
       return;
     }
     // 重放最近一次执行的 SQL（而非编辑器当前文本），保证导出内容与界面展示一致
@@ -317,7 +323,11 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
           )}
           {!batch && result?.isQuery && (
             <span>
-              返回 {(result.rows?.length ?? 0).toLocaleString()} 行 · 耗时 {result.elapsedMs} ms
+              返回 {(result.rows?.length ?? 0).toLocaleString()} 行
+              {returningWrites(result) &&
+                ` · 写入 ${result.truncated ? "≥" : ""}${result.rowsAffected.toLocaleString()} 行`}
+              {" · 耗时 "}
+              {result.elapsedMs} ms
               {result.truncated && (
                 <span className="warn-text">（已达最大返回行数，结果被截断，可导出查看全部）</span>
               )}
@@ -348,13 +358,15 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
                 title={item.sql}
               >
                 <span className="batch-index">#{i + 1}</span>
-                <span className="batch-kind">{item.isQuery ? "查询" : "写入"}</span>
+                <span className="batch-kind">
+                  {item.isQuery ? (returningWrites(item.result) ? "写入·返回" : "查询") : "写入"}
+                </span>
                 {item.error ? (
                   <span className="batch-summary error">失败：{item.error}</span>
                 ) : (
                   <span className="batch-summary">
                     {item.isQuery
-                      ? `${item.result?.rows?.length ?? 0} 行${item.result?.truncated ? "（截断）" : ""}`
+                      ? `${returningWrites(item.result) ? `写入 ${(item.result?.rowsAffected ?? 0).toLocaleString()} 行 · ` : ""}${item.result?.rows?.length ?? 0} 行${item.result?.truncated ? "（截断）" : ""}`
                       : `影响 ${item.rowsAffected} 行`}
                   </span>
                 )}
@@ -475,4 +487,10 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
 function sqlSnippet(sql: string, max = 60): string {
   const oneLine = sql.replace(/\s+/g, " ").trim();
   return oneLine.length > max ? oneLine.slice(0, max) + "…" : oneLine;
+}
+
+/** 带 RETURNING 的写入（INSERT/UPDATE/DELETE … RETURNING）按查询返回结果，但同样改了数据：
+ *  后端把写入行数填在 rowsAffected（结果被截断时只是下界），普通查询为 0。 */
+function returningWrites(result?: QueryResult | null): boolean {
+  return (result?.rowsAffected ?? 0) > 0;
 }

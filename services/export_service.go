@@ -54,6 +54,11 @@ func (s *ExportService) ExportQueryResult(connID string, sqlText string, format 
 	if sqliteutil.Classify(normalized) != sqliteutil.KindQuery {
 		return exporter.Result{}, fmt.Errorf("仅支持导出 SELECT / PRAGMA / EXPLAIN 查询结果")
 	}
+	// 导出会重新执行 SQL：带 RETURNING 的写入虽然按查询分类（要取回返回行），
+	// 重新执行会再写一遍数据，必须拒绝
+	if sqliteutil.IsWriteReturning(normalized) {
+		return exporter.Result{}, fmt.Errorf("带 RETURNING 的写入语句会重新执行并再次修改数据，不能导出；如需保存返回的行请直接查询表")
+	}
 
 	db, err := s.store.DB(connID)
 	if err != nil {
@@ -74,7 +79,7 @@ func (s *ExportService) ExportQueryResult(connID string, sqlText string, format 
 
 // ExportTable 流式导出整张表数据。
 func (s *ExportService) ExportTable(connID string, table string, format string, path string) (exporter.Result, error) {
-	quoted, err := identifier.ValidateAndQuote(table)
+	quoted, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return exporter.Result{}, fmt.Errorf("表名非法: %w", err)
 	}

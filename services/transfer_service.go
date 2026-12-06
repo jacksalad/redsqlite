@@ -50,7 +50,8 @@ func (s *TransferService) validate(req domain.TransferRequest) (domain.TransferR
 	if req.SourceTable == "" || req.TargetTable == "" {
 		return req, fmt.Errorf("缺少源表/目标表名")
 	}
-	if _, err := identifier.ValidateAndQuote(req.SourceTable); err != nil {
+	// 源表是已有对象，只要求能安全引用；目标表名是新建的名字，走白名单
+	if _, err := identifier.QuoteExisting(req.SourceTable); err != nil {
 		return req, fmt.Errorf("源表名非法: %w", err)
 	}
 	if _, err := identifier.ValidateAndQuote(req.TargetTable); err != nil {

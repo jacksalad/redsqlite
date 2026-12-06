@@ -981,3 +981,157 @@ func TestDependentViewsOrder(t *testing.T) {
 		t.Errorf("互相引用的视图应各出现一次，实际 %d 个", len(got))
 	}
 }
+
+// 回归：提交前的外键校验曾是全库范围的——库里别处早已存在的外键违例（例如关闭外键开关
+// 期间写入的历史数据）会让任何一张表的重建都失败。校验范围应收窄到"重建表 + 引用了
+// 重建表的表"：PRAGMA foreign_key_check(表) 只查该表上定义的外键，不查"别人引用我"
+// 的一侧，所以引用方必须单独检查，否则被引用的列改名后会留下外键失配的库。
+func TestRedesignScopesForeignKeyCheck(t *testing.T) {
+	svc, conn := newRedesignStore(t)
+	db, _ := svc.store.DB(conn)
+	if _, err := db.Exec(`
+		PRAGMA foreign_keys = OFF;
+		CREATE TABLE legacy_parent (id INTEGER PRIMARY KEY);
+		CREATE TABLE legacy_child (pid INTEGER REFERENCES legacy_parent(id));
+		INSERT INTO legacy_child VALUES (999);
+		PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatalf("构造历史违例失败: %v", err)
+	}
+	usersBefore := describeColumns(t, svc, conn, "users")
+
+	// ① 与违例无关的表：可以重建
+	err := svc.ApplyTableRedesign(conn, domain.TableRedesign{
+		Table: "logs",
+		Columns: []domain.RedesignColumn{
+			{Name: "msg", Type: "TEXT"},
+			{Name: "", NewName: "note", Type: "TEXT"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("无关表上的外键违例不应阻断重建: %v", err)
+	}
+
+	// ② 重建的是被引用的表，且被引用的主键列改名 → 引用方失配：
+	// 预览期就给出中文原因，执行被拦住（结构不变，无需回滚）
+	rd := domain.TableRedesign{
+		Table: "users",
+		Columns: []domain.RedesignColumn{
+			{Name: "id", NewName: "user_id", Type: "INTEGER", PrimaryKey: true},
+			{Name: "name", Type: "TEXT", NotNull: true},
+			{Name: "score", Type: "REAL"},
+		},
+	}
+	preview, err := svc.PreviewTableRedesign(conn, rd)
+	if err != nil || !strings.Contains(preview.Blocked, "外键引用") {
+		t.Errorf("被引用的主键列改名应在预览期阻断并说明原因: blocked=%q err=%v", preview.Blocked, err)
+	}
+	if err = svc.ApplyTableRedesign(conn, rd); err == nil {
+		t.Fatal("被引用的主键列改名应被拦住")
+	}
+	if usersBefore != describeColumns(t, svc, conn, "users") {
+		t.Errorf("被拦住后 users 结构应保持原样:\n前: %s\n后: %s", usersBefore, describeColumns(t, svc, conn, "users"))
+	}
+
+	// ③ 引用了重建表的表上有违例（悬空的 orders 行）：属于本次校验范围，必须拦住并回滚。
+	// 预览期拦不住数据层面的违例，靠的是提交前的 foreign_key_check(orders)
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF; INSERT INTO orders (user_id, amount) VALUES (424242, 1); PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatalf("制造悬空的外键行失败: %v", err)
+	}
+	err = svc.ApplyTableRedesign(conn, domain.TableRedesign{
+		Table: "users",
+		Columns: []domain.RedesignColumn{
+			{Name: "id", Type: "INTEGER", PrimaryKey: true},
+			{Name: "name", Type: "TEXT", NotNull: true},
+			{Name: "score", Type: "REAL"},
+			{Name: "", NewName: "nick", Type: "TEXT"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "外键检查未通过") {
+		t.Errorf("引用了重建表的表上的违例应阻断提交: err=%v", err)
+	}
+	if usersBefore != describeColumns(t, svc, conn, "users") {
+		t.Errorf("回滚后 users 结构应保持原样:\n前: %s\n后: %s", usersBefore, describeColumns(t, svc, conn, "users"))
+	}
+	if _, err := db.Exec(`INSERT INTO orders (user_id, amount) VALUES (1, 1)`); err != nil {
+		t.Errorf("重建失败后外键开关应恢复: %v", err)
+	}
+}
+
+// 回归：无主键表的隐式 rowid 曾在重建后被重新编号（变成 1..n）。rowid 是这类表的
+// 行定位键（不变量 4），外部按 rowid 记下的引用（导出文件、日志、别的系统）会全部错位。
+func TestRedesignKeepsImplicitRowid(t *testing.T) {
+	svc, conn := newRedesignStore(t)
+	db, _ := svc.store.DB(conn)
+	if _, err := db.Exec(`INSERT INTO logs(rowid, msg) VALUES (5, 'a'), (100, 'b'), (2000, 'c')`); err != nil {
+		t.Fatalf("准备数据失败: %v", err)
+	}
+
+	rd := domain.TableRedesign{
+		Table: "logs",
+		Columns: []domain.RedesignColumn{
+			{Name: "msg", Type: "TEXT"},
+			{Name: "", NewName: "note", Type: "TEXT"},
+		},
+	}
+	preview, err := svc.PreviewTableRedesign(conn, rd)
+	if err != nil || preview.Blocked != "" {
+		t.Fatalf("预览不应阻断: blocked=%q err=%v", preview.Blocked, err)
+	}
+	if len(preview.SQL) < 2 || !strings.Contains(preview.SQL[1], "(rowid, ") {
+		t.Errorf("拷数据语句应显式带上 rowid: %v", preview.SQL)
+	}
+	if err := svc.ApplyTableRedesign(conn, rd); err != nil {
+		t.Fatalf("重建失败: %v", err)
+	}
+	// rowid -> msg；夹具里的触发器已插入两条 'new'（rowid 1、2），一并要求保持不变
+	got := map[int64]string{}
+	rows, err := db.Query(`SELECT rowid, msg FROM logs`)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	for rows.Next() {
+		var id int64
+		var msg string
+		if err := rows.Scan(&id, &msg); err != nil {
+			t.Fatalf("读取失败: %v", err)
+		}
+		got[id] = msg
+	}
+	rows.Close()
+	if len(got) != 5 || got[1] != "new" || got[2] != "new" || got[5] != "a" || got[100] != "b" || got[2000] != "c" {
+		t.Errorf("重建后隐式 rowid 应保持不变: %v", got)
+	}
+
+	// 去掉 INTEGER PRIMARY KEY（rowid 别名）后，隐式 rowid 沿用原来的主键值而不是重新编号
+	if _, err := db.Exec(`CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT);
+		INSERT INTO plain VALUES (7, 'x'), (900, 'y');`); err != nil {
+		t.Fatalf("准备 plain 表失败: %v", err)
+	}
+	if err := svc.ApplyTableRedesign(conn, domain.TableRedesign{
+		Table: "plain",
+		Columns: []domain.RedesignColumn{
+			{Name: "id", Type: "INTEGER"},
+			{Name: "v", Type: "TEXT"},
+		},
+	}); err != nil {
+		t.Fatalf("去掉主键的重建失败: %v", err)
+	}
+	rows, err = db.Query(`SELECT rowid, id FROM plain ORDER BY rowid`)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	var pairs []string
+	for rows.Next() {
+		var rid, id int64
+		if err := rows.Scan(&rid, &id); err != nil {
+			t.Fatalf("读取失败: %v", err)
+		}
+		if rid != id {
+			pairs = append(pairs, fmt.Sprintf("rowid=%d id=%d", rid, id))
+		}
+	}
+	rows.Close()
+	if len(pairs) > 0 {
+		t.Errorf("去掉 rowid 别名后 rowid 应沿用原主键值: %v", pairs)
+	}
+}

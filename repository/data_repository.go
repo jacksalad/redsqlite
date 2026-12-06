@@ -85,7 +85,7 @@ func (r *DataRepository) GetTableData(ctx context.Context, req domain.TableDataR
 		return domain.TableData{}, err
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(req.Table)
+	quotedTable, err := identifier.QuoteExisting(req.Table)
 	if err != nil {
 		return domain.TableData{}, fmt.Errorf("表名非法: %w", err)
 	}
@@ -112,7 +112,7 @@ func (r *DataRepository) GetTableData(ctx context.Context, req domain.TableDataR
 	if useRowid {
 		cursorCol, cursorAlias = "rowid", identifier.RowidName
 	} else if editable && len(keys) == 1 {
-		if quoted, qerr := identifier.ValidateAndQuote(keys[0]); qerr == nil {
+		if quoted, qerr := identifier.QuoteExisting(keys[0]); qerr == nil {
 			cursorCol, cursorAlias = quoted, keys[0]
 		}
 	}
@@ -148,7 +148,7 @@ func (r *DataRepository) GetTableData(ctx context.Context, req domain.TableDataR
 			if !found {
 				return domain.TableData{}, fmt.Errorf("排序列 %q 不存在", sortCol)
 			}
-			q, qerr := identifier.ValidateAndQuote(sortCol)
+			q, qerr := identifier.QuoteExisting(sortCol)
 			if qerr != nil {
 				return domain.TableData{}, fmt.Errorf("排序列名非法: %w", qerr)
 			}
@@ -427,7 +427,7 @@ func (r *DataRepository) countRows(ctx context.Context, table string, columnName
 	if err != nil {
 		return 0, err
 	}
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
 	}
@@ -466,6 +466,7 @@ func (r *DataRepository) countRows(ctx context.Context, table string, columnName
 }
 
 // filterCondition 构造跨列文本过滤条件（不含 WHERE 前缀）。
+// 列名来自表结构，含控制字符、无法安全引用的个别列直接跳过，不让一列拖垮整个过滤。
 func filterCondition(columnNames []string, filter string) (string, []any, error) {
 	if strings.TrimSpace(filter) == "" {
 		return "", nil, nil
@@ -473,9 +474,9 @@ func filterCondition(columnNames []string, filter string) (string, []any, error)
 	var conds []string
 	var args []any
 	for _, name := range columnNames {
-		quoted, err := identifier.ValidateAndQuote(name)
+		quoted, err := identifier.QuoteExisting(name)
 		if err != nil {
-			return "", nil, fmt.Errorf("列名非法: %w", err)
+			continue
 		}
 		conds = append(conds, fmt.Sprintf("CAST(%s AS TEXT) LIKE ? ESCAPE '\\'", quoted))
 		args = append(args, "%"+escapeLike(strings.TrimSpace(filter))+"%")
@@ -503,7 +504,7 @@ func buildFilterConditions(conditions []domain.FilterCondition, columnNames []st
 		if !valid[c.Column] {
 			return "", nil, fmt.Errorf("第 %d 个筛选条件的列 %q 不存在", i+1, c.Column)
 		}
-		quoted, err := identifier.ValidateAndQuote(c.Column)
+		quoted, err := identifier.QuoteExisting(c.Column)
 		if err != nil {
 			return "", nil, fmt.Errorf("第 %d 个筛选条件的列名非法: %w", i+1, err)
 		}
@@ -601,7 +602,7 @@ func (r *DataRepository) InsertRow(ctx context.Context, table string, values map
 		if !validCols[name] {
 			return 0, fmt.Errorf("列 %q 不存在于表 %q", name, table)
 		}
-		quoted, err := identifier.ValidateAndQuote(name)
+		quoted, err := identifier.QuoteExisting(name)
 		if err != nil {
 			return 0, fmt.Errorf("列名非法: %w", err)
 		}
@@ -617,7 +618,7 @@ func (r *DataRepository) InsertRow(ctx context.Context, table string, values map
 		return 0, fmt.Errorf("没有可插入的字段")
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
 	}
@@ -632,6 +633,20 @@ func (r *DataRepository) InsertRow(ctx context.Context, table string, values map
 	return id, nil
 }
 
+// columnExists 判断列是否属于表（以表结构为准）。
+func (r *DataRepository) columnExists(table, column string) (bool, error) {
+	columns, err := r.schema.GetTableColumns(table)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range columns {
+		if c.Name == column {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // UpdateCell 更新由 key 定位的行的某一列。
 // key 形如 {"id": 5} 或 {"__rowid__": 12}（文档 6.4）。
 func (r *DataRepository) UpdateCell(ctx context.Context, table string, key map[string]any, column string, value any) (int64, error) {
@@ -643,7 +658,7 @@ func (r *DataRepository) UpdateCell(ctx context.Context, table string, key map[s
 		return 0, fmt.Errorf("数据库以只读方式打开，无法写入")
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
 	}
@@ -662,7 +677,7 @@ func (r *DataRepository) UpdateCell(ctx context.Context, table string, key map[s
 	if !colValid {
 		return 0, fmt.Errorf("列 %q 不存在于表 %q", column, table)
 	}
-	quotedColumn, err := identifier.ValidateAndQuote(column)
+	quotedColumn, err := identifier.QuoteExisting(column)
 	if err != nil {
 		return 0, fmt.Errorf("列名非法: %w", err)
 	}
@@ -702,7 +717,7 @@ func (r *DataRepository) DeleteRows(ctx context.Context, table string, keys []ma
 		return 0, fmt.Errorf("没有选择要删除的行")
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
 	}
@@ -742,14 +757,20 @@ func (r *DataRepository) GetCellBlob(ctx context.Context, table string, key map[
 		return domain.BinaryContent{}, err
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return domain.BinaryContent{}, fmt.Errorf("表名非法: %w", err)
 	}
-	quotedColumn, err := identifier.ValidateAndQuote(column)
+	// 列必须真实存在：SQLite 对匹配不到任何列的双引号标识符会退回成字符串字面量
+	// （DQS 兼容特性），不校验的话会把列名本身当成单元格内容返回
+	exists, err := r.columnExists(table, column)
 	if err != nil {
-		return domain.BinaryContent{}, fmt.Errorf("列名非法: %w", err)
+		return domain.BinaryContent{}, err
 	}
+	if !exists {
+		return domain.BinaryContent{}, fmt.Errorf("列 %q 不存在于表 %q", column, table)
+	}
+	quotedColumn := identifier.Quote(column)
 
 	whereSQL, whereArgs, err := buildRowSelector(key)
 	if err != nil {
@@ -815,7 +836,7 @@ func (r *DataRepository) DuplicateRows(ctx context.Context, table string, keys [
 		return 0, fmt.Errorf("没有选择要复制的行")
 	}
 
-	quotedTable, err := identifier.ValidateAndQuote(table)
+	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
 	}
@@ -896,7 +917,7 @@ func buildRowSelector(key map[string]any) (string, []any, error) {
 		if name == identifier.RowidName {
 			conds = append(conds, "rowid = ?")
 		} else {
-			quoted, err := identifier.ValidateAndQuote(name)
+			quoted, err := identifier.QuoteExisting(name)
 			if err != nil {
 				return "", nil, fmt.Errorf("定位字段名非法: %w", err)
 			}

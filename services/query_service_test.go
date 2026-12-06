@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/redjack/redsqlite/internal/appdata"
@@ -137,5 +138,63 @@ func TestPreviewFlagsCteWritesAndReplace(t *testing.T) {
 	}
 	if n := countVia(t, db, `SELECT COUNT(*) FROM log`); n != 0 {
 		t.Errorf("log 应已清空，实际 %d 行", n)
+	}
+}
+
+// 回归：INSERT … RETURNING 曾显示"影响 0 行"且不展示返回的行。
+func TestExecuteReturningShowsRows(t *testing.T) {
+	svc, conn, db := newQueryFixture(t)
+
+	items, err := svc.Preview("insert into t (id) values (7) returning id")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("预检失败: %d 项 err=%v", len(items), err)
+	}
+	if items[0].Kind != "query" || items[0].Dangerous {
+		t.Errorf("RETURNING 语句应按查询类型预检且不危险: %+v", items[0])
+	}
+
+	res, err := svc.Execute(conn, "insert into t (id) values (7) returning id")
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if !res.IsQuery || len(res.Rows) != 1 || res.RowsAffected != 1 {
+		t.Errorf("RETURNING 应返回 1 行并报告写入 1 行: %+v", res)
+	}
+	if n := countVia(t, db, `SELECT COUNT(*) FROM t WHERE id = 7`); n != 1 {
+		t.Errorf("数据应已写入，实际 %d 行", n)
+	}
+
+	// 危险判定不受 RETURNING 影响
+	items, _ = svc.Preview("with x as (select 1) delete from t returning *")
+	if len(items) != 1 || !items[0].Dangerous {
+		t.Errorf("带 RETURNING 的整表删除仍应判为危险: %+v", items)
+	}
+}
+
+// 导出会重新执行 SQL：带 RETURNING 的写入按查询分类（要取回返回行），若导出入口放行，
+// 就会再写一遍数据。必须在导出入口显式拒绝。
+func TestExportRejectsWriteReturning(t *testing.T) {
+	qsvc, conn, db := newQueryFixture(t)
+	exporter := NewExportService(qsvc.store)
+	out := filepath.Join(t.TempDir(), "returning.csv")
+
+	_, err := exporter.ExportQueryResult(conn, "INSERT INTO t (id) VALUES (9) RETURNING id", "csv", out)
+	if err == nil || !strings.Contains(err.Error(), "RETURNING") {
+		t.Fatalf("导出带 RETURNING 的写入应被拒绝并说明原因: %v", err)
+	}
+	if n := countVia(t, db, `SELECT COUNT(*) FROM t WHERE id = 9`); n != 0 {
+		t.Errorf("被拒绝的导出不应执行写入，实际 %d 行", n)
+	}
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Errorf("被拒绝的导出不应产生文件")
+	}
+
+	// 普通查询仍可导出（CSV 带 UTF-8 BOM + 表头）
+	res, err := exporter.ExportQueryResult(conn, "SELECT id FROM t", "csv", out)
+	if err != nil {
+		t.Fatalf("普通查询导出失败: %v", err)
+	}
+	if data, readErr := os.ReadFile(out); readErr != nil || !strings.Contains(string(data), "id") {
+		t.Errorf("普通查询导出内容异常: err=%v res=%+v", readErr, res)
 	}
 }

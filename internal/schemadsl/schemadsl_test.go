@@ -68,8 +68,19 @@ func TestBuildAlter(t *testing.T) {
 			wantErr: "不支持的操作类型",
 		},
 		{
-			name:    "非法表名",
-			op:      domain.TableOp{Kind: "dropTable", Table: `u"x`},
+			// 已有的表名/列名只要求能安全引用（经 SQL 页建出的名字不受白名单限制）
+			name: "已有表列名含特殊字符",
+			op:   domain.TableOp{Kind: "renameColumn", Table: `ord"er;--（x）[y]`, Column: "count+1", NewName: "count_plus"},
+			want: `ALTER TABLE "ord""er;--（x）[y]" RENAME COLUMN "count+1" TO "count_plus"`,
+		},
+		{
+			name:    "改名后的新列名仍走白名单",
+			op:      domain.TableOp{Kind: "renameColumn", Table: "users", Column: "a", NewName: "b;c"},
+			wantErr: "新列名非法",
+		},
+		{
+			name:    "表名含控制字符",
+			op:      domain.TableOp{Kind: "dropTable", Table: "u\nx"},
 			wantErr: "表名非法",
 		},
 	}
@@ -448,13 +459,71 @@ func TestBuildCreateIndex(t *testing.T) {
 		{Table: "t", Name: "", Columns: []string{"a"}},       // 空名
 		{Table: "t", Name: "i", Columns: nil},                // 无列
 		{Table: "t", Name: "i", Columns: []string{"a", "a"}}, // 重复列
-		{Table: "t", Name: `i"x`, Columns: []string{"a"}},    // 非法名
-		{Table: `t;x`, Name: "i", Columns: []string{"a"}},    // 非法表名
+		{Table: "t", Name: `i"x`, Columns: []string{"a"}},    // 非法名（索引名是新建的名字）
+		{Table: "t\nx", Name: "i", Columns: []string{"a"}},   // 表名含控制字符
+		{Table: "t", Name: "i", Columns: []string{"a\x00b"}}, // 列名含控制字符
 	}
 	for _, spec := range bad {
 		if _, err := BuildCreateIndex(spec); err == nil {
 			t.Errorf("spec %+v 应报错", spec)
 		}
+	}
+
+	// 已有的表名/列名只要求能安全引用（经 SQL 页建出的名字不受白名单限制）
+	sqlText, err = BuildCreateIndex(domain.CreateIndexSpec{
+		Table: `ord"er;（x）`, Name: "idx_special", Columns: []string{"count+1", "金额（元）"},
+	})
+	if err != nil {
+		t.Fatalf("已有表列名含特殊字符不应报错: %v", err)
+	}
+	if want := `CREATE INDEX "idx_special" ON "ord""er;（x）" ("count+1", "金额（元）")`; sqlText != want {
+		t.Fatalf("SQL = %q, want %q", sqlText, want)
+	}
+}
+
+// 表重建：保留下来的列名是数据库里已有的名字（可能含白名单以外的字符），只要求能安全
+// 引用；新列名与改名后的列名仍是新建的名字，走白名单。
+func TestBuildCreateTableRebuild(t *testing.T) {
+	existing := map[string]bool{"count+1": true, "金额（元）": true, `x"y`: true}
+	sqlText, err := BuildCreateTableRebuild(domain.CreateTableSpec{
+		Table: "__rs_tmp_t",
+		Columns: []domain.ColumnSpec{
+			{Name: "count+1", Type: "TEXT"},
+			{Name: "金额（元）", Type: "REAL"},
+			{Name: "x\"y", Type: "TEXT"},
+			{Name: "total", Type: "INTEGER", PrimaryKey: true},
+		},
+		ForeignKeys: []domain.ForeignKeySpec{{Column: "count+1", RefTable: `par"ent（p）`, RefColumn: "code+x"}},
+	}, false, existing)
+	if err != nil {
+		t.Fatalf("已有列名含特殊字符的重建不应报错: %v", err)
+	}
+	for _, want := range []string{
+		`"count+1" TEXT`, `"金额（元）" REAL`, `"x""y" TEXT`,
+		`FOREIGN KEY ("count+1") REFERENCES "par""ent（p）" ("code+x")`,
+	} {
+		if !strings.Contains(sqlText, want) {
+			t.Errorf("缺少 %q:\n%s", want, sqlText)
+		}
+	}
+
+	// 新列名（不在 existing 里）仍走白名单
+	if _, err := BuildCreateTableRebuild(domain.CreateTableSpec{
+		Table:   "__rs_tmp_t",
+		Columns: []domain.ColumnSpec{{Name: "new;col", Type: "TEXT"}},
+	}, false, existing); err == nil || !strings.Contains(err.Error(), "非法") {
+		t.Errorf("新列名含白名单以外的字符应报错: %v", err)
+	}
+	// 复合主键的表级子句同样按"已有/新建"区分
+	sqlText, err = BuildCreateTableRebuild(domain.CreateTableSpec{
+		Table: "__rs_tmp_t",
+		Columns: []domain.ColumnSpec{
+			{Name: "count+1", Type: "TEXT", PrimaryKey: true},
+			{Name: "part-2", Type: "TEXT", PrimaryKey: true},
+		},
+	}, true, existing)
+	if err != nil || !strings.Contains(sqlText, `PRIMARY KEY ("count+1", "part-2")`) || !strings.HasSuffix(sqlText, " STRICT") {
+		t.Errorf("复合主键的已有列名应可引用: %v\n%s", err, sqlText)
 	}
 }
 

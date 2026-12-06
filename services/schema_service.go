@@ -141,7 +141,7 @@ func (s *SchemaService) DropTrigger(connID string, name string) error {
 	if typ != "trigger" {
 		return fmt.Errorf("对象 %q 不是触发器", name)
 	}
-	quoted, err := quoteIdent(name)
+	quoted, err := quoteExisting(name)
 	if err != nil {
 		return err
 	}
@@ -176,7 +176,7 @@ func (s *SchemaService) DropIndex(connID string, name string) error {
 	if strings.TrimSpace(sqlText) == "" {
 		return errors.New("该索引由表约束（主键/唯一）自动创建，需通过修改表结构移除")
 	}
-	quoted, err := quoteIdent(name)
+	quoted, err := quoteExisting(name)
 	if err != nil {
 		return err
 	}
@@ -255,11 +255,10 @@ func (b *boundSchema) previewCreateIndex(spec domain.CreateIndexSpec) (domain.Cr
 			return domain.CreateIndexPreview{Blocked: fmt.Sprintf("已存在同名对象 %q", name)}, nil
 		}
 	} else {
-		base := "idx_" + spec.Table + "_" + strings.Join(spec.Columns, "_")
-		base = strings.ReplaceAll(base, " ", "_")
-		if len(base) > 60 {
-			base = base[:60]
-		}
+		// 自动命名由已有表名/列名派生：它们可能含白名单以外的字符或多字节字符，
+		// 替换成 _ 并按字符边界截断（索引名是新建的名字，仍要过白名单）
+		base := "idx_" + identifier.Sanitize(spec.Table) + "_" + identifier.Sanitize(strings.Join(spec.Columns, "_"))
+		base = identifier.Clip(strings.ReplaceAll(base, " ", "_"), 60)
 		candidate := base
 		for i := 2; ; i++ {
 			exists, err := b.schema.NameExists(candidate)
@@ -585,9 +584,19 @@ func fkRefSummary(refs []repository.ForeignKeyRef) string {
 	return strings.Join(parts, "、")
 }
 
-// quoteIdent 校验并安全引用标识符（服务层生成 DROP 语句用）。
+// quoteIdent 校验并安全引用用户新建的名字（白名单）。
 func quoteIdent(name string) (string, error) {
 	quoted, err := identifier.ValidateAndQuote(name)
+	if err != nil {
+		return "", fmt.Errorf("名称非法: %w", err)
+	}
+	return quoted, nil
+}
+
+// quoteExisting 引用数据库里已有的对象名（删除的目标、保持不变的名字）：
+// 只要求能安全引用，见 identifier.QuoteExisting。
+func quoteExisting(name string) (string, error) {
+	quoted, err := identifier.QuoteExisting(name)
 	if err != nil {
 		return "", fmt.Errorf("名称非法: %w", err)
 	}

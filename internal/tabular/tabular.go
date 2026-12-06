@@ -54,14 +54,15 @@ func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]s
 		return Result{}, fmt.Errorf("没有可导入的列映射")
 	}
 
-	// 校验目标列，构造 INSERT 语句
+	// 校验目标列，构造 INSERT 语句。目标表与列是已有对象（向导里从表结构中选出来，
+	// 名字可能含白名单以外的字符），只要求能安全引用；写错的列名由 SQLite 在预编译时报错
 	var colParts, placeholders []string
 	var srcIndexes []int
 	for i, target := range req.Mapping {
 		if strings.TrimSpace(target) == "" {
 			continue // 跳过该来源列
 		}
-		quoted, err := identifier.ValidateAndQuote(target)
+		quoted, err := identifier.QuoteExisting(target)
 		if err != nil {
 			return Result{}, fmt.Errorf("第 %d 个映射的目标列名非法: %w", i+1, err)
 		}
@@ -72,7 +73,7 @@ func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]s
 	if len(colParts) == 0 {
 		return Result{}, fmt.Errorf("没有可导入的列映射")
 	}
-	quotedTable, err := identifier.ValidateAndQuote(req.Table)
+	quotedTable, err := identifier.QuoteExisting(req.Table)
 	if err != nil {
 		return Result{}, fmt.Errorf("表名非法: %w", err)
 	}

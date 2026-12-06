@@ -351,13 +351,15 @@ func writable(path string) bool {
 
 // buildDSN 构造 modernc.org/sqlite 的 file: URI DSN，
 // 通过 _pragma 参数保证连接级 PRAGMA 生效（文档 6.1）。
+// 只读连接不设置 WAL：切换日志模式要改写文件头，在 mode=ro 连接上会失败，
+// 导致只读库打不开并被报成"文件可能已损坏"——只读连接沿用文件现有的日志模式。
 func buildDSN(path string, readOnly bool, enableWAL bool) (string, error) {
 	slashPath := "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")
 	u := url.URL{Scheme: "file", Path: slashPath}
 	q := u.Query()
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
-	if enableWAL {
+	if enableWAL && !readOnly {
 		q.Add("_pragma", "journal_mode(WAL)")
 	}
 	if readOnly {

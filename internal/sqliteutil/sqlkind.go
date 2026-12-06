@@ -105,6 +105,7 @@ func FirstKeyword(sql string) string {
 // Classify 根据首关键字判断语句类型（文档 6.5：不能只看前缀，
 // 需先去注释与空白；WITH 前缀按 CTE 之后的主语句判断——WITH … DELETE
 // 同样会改数据，按查询执行会改了数据却不按写入反馈）。
+// 写入语句带 RETURNING 时有结果集返回，归为查询（执行上才能取回返回行）。
 func Classify(sql string) SQLKind {
 	kw := FirstKeyword(skipCte(Normalize(sql)))
 	switch kw {
@@ -113,8 +114,23 @@ func Classify(sql string) SQLKind {
 	case "":
 		return KindInvalid
 	default:
+		if IsWriteReturning(sql) {
+			return KindQuery
+		}
 		return KindExec
 	}
+}
+
+// IsWriteReturning 判断语句是否为"带 RETURNING 的写入"：主语句是 INSERT/UPDATE/DELETE/
+// REPLACE（可带 WITH 前缀）且顶层出现 RETURNING 子句（引号内与括号内的不算）。
+// 这类语句既改数据又返回行——按写入执行会把返回行丢掉并显示"影响 0 行"。
+func IsWriteReturning(sql string) bool {
+	s := Normalize(sql)
+	switch FirstKeyword(skipCte(s)) {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return hasTopLevelKeyword(s, "returning")
+	}
+	return false
 }
 
 // CountStatements 统计非空语句数量，分号必须位于字符串/注释之外；
@@ -384,10 +400,15 @@ func AnalyzeDangerous(sql string) DangerousReport {
 // insertReplaceRe 识别主语句开头的 INSERT OR REPLACE（忽略大小写与中间空白）。
 var insertReplaceRe = regexp.MustCompile(`(?i)^INSERT\s+OR\s+REPLACE\b`)
 
-// hasTopLevelWhere 检测语句顶层是否出现 WHERE 关键字：跳过字符串字面量、
-// 引号标识符与括号（子查询）内部。UPDATE/DELETE 只有顶层 WHERE 才限定
-// 作用行——把子查询或字符串里的 WHERE 误算进来会漏掉"整表操作"提示。
+// hasTopLevelWhere 检测语句顶层是否出现 WHERE 关键字。UPDATE/DELETE 只有顶层 WHERE
+// 才限定作用行——把子查询或字符串里的 WHERE 误算进来会漏掉"整表操作"提示。
 func hasTopLevelWhere(s string) bool {
+	return hasTopLevelKeyword(s, "where")
+}
+
+// hasTopLevelKeyword 检测语句顶层是否出现关键字 kw（传入小写）：跳过字符串字面量、
+// 引号标识符与括号（子查询）内部。
+func hasTopLevelKeyword(s string, kw string) bool {
 	depth := 0
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -401,7 +422,7 @@ func hasTopLevelWhere(s string) bool {
 			if depth > 0 {
 				depth--
 			}
-		case (c == 'w' || c == 'W') && depth == 0 && matchKeywordAt(s, i, "where"):
+		case depth == 0 && (c|0x20) == kw[0] && matchKeywordAt(s, i, kw):
 			return true
 		}
 		i++

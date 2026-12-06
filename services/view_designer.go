@@ -38,9 +38,14 @@ func validateViewBody(body string) (string, error) {
 	}
 }
 
-// buildCreateViewSQL 生成 CREATE VIEW 语句（视图名已校验）。
-func buildCreateViewSQL(spec domain.ViewSpec) (string, string, error) {
-	quoted, err := quoteIdent(spec.Name)
+// buildCreateViewSQL 生成 CREATE VIEW 语句。nameIsExisting 为 true 表示视图名是
+// 数据库里已有的名字（修改视图且未改名），只要求能安全引用；否则是新建的名字，走白名单。
+func buildCreateViewSQL(spec domain.ViewSpec, nameIsExisting bool) (string, string, error) {
+	quote := quoteIdent
+	if nameIsExisting {
+		quote = quoteExisting
+	}
+	quoted, err := quote(spec.Name)
 	if err != nil {
 		return "", "", err
 	}
@@ -87,7 +92,7 @@ func (s *SchemaService) PreviewCreateView(connID string, spec domain.ViewSpec) (
 	if b.store.ReadOnly(b.connID) {
 		return domain.ViewOpPreview{Blocked: "数据库以只读方式打开，无法修改结构"}, nil
 	}
-	sqlText, _, err := buildCreateViewSQL(spec)
+	sqlText, _, err := buildCreateViewSQL(spec, false)
 	if err != nil {
 		return domain.ViewOpPreview{Blocked: err.Error()}, nil
 	}
@@ -138,11 +143,11 @@ func (s *SchemaService) PreviewAlterView(connID string, spec domain.ViewSpec) (d
 	if typ != "view" {
 		return domain.ViewOpPreview{Blocked: fmt.Sprintf("对象 %q 不是视图", oldName)}, nil
 	}
-	sqlText, _, err := buildCreateViewSQL(spec)
+	sqlText, _, err := buildCreateViewSQL(spec, spec.Name == oldName)
 	if err != nil {
 		return domain.ViewOpPreview{Blocked: err.Error()}, nil
 	}
-	quotedOld, err := quoteIdent(oldName)
+	quotedOld, err := quoteExisting(oldName)
 	if err != nil {
 		return domain.ViewOpPreview{}, err
 	}
@@ -203,7 +208,7 @@ func (s *SchemaService) PreviewDropView(connID string, name string) (domain.View
 	if typ != "view" {
 		return domain.ViewOpPreview{Blocked: fmt.Sprintf("对象 %q 不是视图", name)}, nil
 	}
-	quoted, err := quoteIdent(name)
+	quoted, err := quoteExisting(name)
 	if err != nil {
 		return domain.ViewOpPreview{}, err
 	}

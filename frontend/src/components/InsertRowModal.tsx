@@ -4,6 +4,7 @@ import { getErrorMessage } from "../api/errors";
 import { Modal } from "./Modal";
 import { toastError, toastSuccess } from "../stores/toastStore";
 import type { ColumnInfo } from "../types";
+import { cellInputValue } from "../utils/cellInput";
 
 interface InsertRowModalProps {
   connId: string;
@@ -45,7 +46,8 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
       const payload: Record<string, unknown> = {};
       for (const c of columns ?? []) {
         if (isAutoIncrement(c)) continue; // 留空让 SQLite 自增
-        const text = (values[c.name] ?? "").trim();
+        const raw = values[c.name] ?? "";
+        const text = raw.trim();
         if (nulls[c.name]) {
           if (!c.notNull) payload[c.name] = null;
           continue;
@@ -58,7 +60,8 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
           }
           continue; // 空文本且允许 NULL：省略，交给默认值
         }
-        payload[c.name] = parseByType(text, c.type);
+        // TEXT 列原样回传（首尾空白与前导零都是数据），其余列按字面样式识别数字
+        payload[c.name] = cellInputValue(raw, c.type);
       }
       await api.insertRow(connId, table, payload);
       toastSuccess("已插入 1 行");
@@ -125,21 +128,4 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
       )}
     </Modal>
   );
-}
-
-function parseByType(text: string, type: string): string | number {
-  const t = type.toUpperCase();
-  // 超出 JS 安全整数范围的整数字符串原样回传，由 SQLite 亲和性转换（V3.0）
-  const safeInt = (s: string): number | string => {
-    const n = Number.parseInt(s, 10);
-    return Number.isSafeInteger(n) ? n : s;
-  };
-  if (/INT/.test(t) && /^-?\d+$/.test(text)) return safeInt(text);
-  if (/(REAL|FLOA|DOUB|NUM|DEC)/.test(t) && /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(text)) {
-    return Number.parseFloat(text);
-  }
-  // 动态类型：数字样式的文本也转为数字，符合 SQLite 亲和性
-  if (/^-?\d+$/.test(text)) return safeInt(text);
-  if (/^-?\d+\.\d+$/.test(text)) return Number.parseFloat(text);
-  return text;
 }
