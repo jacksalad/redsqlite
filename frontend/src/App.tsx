@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { Toolbar } from "./components/Toolbar";
 import { SchemaTree } from "./components/SchemaTree";
+import { TabPanes } from "./components/TabPanes";
 import { TabsBar } from "./components/TabsBar";
 import { ConnectionTabs } from "./components/ConnectionTabs";
 import { ToastHost } from "./components/ToastHost";
@@ -16,14 +17,21 @@ import { useTabsStore } from "./stores/tabsStore";
 import { useUiStore } from "./stores/uiStore";
 import { applyTheme } from "./utils/theme";
 
-function ActivePage() {
+/** 内容区：所有 Tab 常驻挂载、只显示激活的那个（切换不丢状态，见 TabPanes）。 */
+function TabPages() {
   const tabs = useTabsStore((s) => s.tabs);
   const activeId = useTabsStore((s) => s.activeId);
-  const active = tabs.find((t) => t.id === activeId);
-  if (!active) return <div className="empty-tab-state">从左侧选择一个表，或点击「新建查询」</div>;
-  if (active.kind === "table") return <TableDataPage key={active.id} tab={active} />;
-  if (active.kind === "structure") return <StructurePage key={active.id} tab={active} />;
-  return <QueryPage key={active.id} tab={active} />;
+  return (
+    <TabPanes
+      items={tabs}
+      activeId={activeId}
+      render={(tab, active) => {
+        if (tab.kind === "table") return <TableDataPage tab={tab} active={active} />;
+        if (tab.kind === "structure") return <StructurePage tab={tab} active={active} />;
+        return <QueryPage tab={tab} active={active} />;
+      }}
+    />
+  );
 }
 
 export default function App() {
@@ -76,7 +84,7 @@ export default function App() {
             <SchemaTree />
             <main className="content">
               <TabsBar />
-              <ActivePage />
+              <TabPages />
             </main>
           </>
         ) : (

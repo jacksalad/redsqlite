@@ -86,8 +86,21 @@ func BuildAlter(op domain.TableOp) (string, error) {
 
 // BuildCreateTable 生成 CREATE TABLE 语句。
 // 单列 INTEGER 主键渲染为列级 PRIMARY KEY [AUTOINCREMENT]；
-// 复合主键渲染为表级 PRIMARY KEY (...)；外键渲染为表级 FOREIGN KEY 子句（V2.3）。
+// 复合主键与单列非 INTEGER 主键渲染为表级 PRIMARY KEY (...)（后者不是 rowid 别名）；
+// 外键渲染为表级 FOREIGN KEY 子句（V2.3）。
 func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
+	return buildCreateTable(spec, false)
+}
+
+// BuildCreateTableStrict 与 BuildCreateTable 相同，但附带 STRICT 表选项。
+// 仅供表重建使用：STRICT 表重建后必须仍是 STRICT，否则会被悄悄放宽成普通表；
+// 建表规格由前端绑定模型承载，不为此增加字段。STRICT 表的列类型限定为
+// INT/INTEGER/REAL/TEXT/BLOB/ANY，在生成 DDL 前校验。
+func BuildCreateTableStrict(spec domain.CreateTableSpec) (string, error) {
+	return buildCreateTable(spec, true)
+}
+
+func buildCreateTable(spec domain.CreateTableSpec, strict bool) (string, error) {
 	if len(spec.Table) > maxIdentLen {
 		return "", fmt.Errorf("表名过长")
 	}
@@ -108,6 +121,9 @@ func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
 		if err := validateColumnSpec(c, false); err != nil {
 			return "", err
 		}
+		if strict && !isStrictType(c.Type) {
+			return "", fmt.Errorf("STRICT 表的字段 %q 类型非法：只能是 INT/INTEGER/REAL/TEXT/BLOB/ANY（当前 %q）", c.Name, c.Type)
+		}
 		if seen[c.Name] {
 			return "", fmt.Errorf("字段名重复: %s", c.Name)
 		}
@@ -127,7 +143,8 @@ func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
 		return "", fmt.Errorf("AUTOINCREMENT 只能用于 INTEGER 类型的主键")
 	}
 
-	// 仅精确 INTEGER 主键渲染为列级（rowid 别名）；INT 等走表级，同样合法
+	// 单列主键：精确 INTEGER 渲染为列级（rowid 别名），其余类型（INT/BIGINT/TEXT…）
+	// 与复合主键一样走表级——两边都不渲染会静默丢掉主键
 	singleIntPK := len(pkCols) == 1 && strings.EqualFold(strings.TrimSpace(pkCols[0].Type), "INTEGER")
 	defs := make([]string, 0, len(spec.Columns)+1+len(spec.ForeignKeys))
 	for _, c := range spec.Columns {
@@ -137,7 +154,7 @@ func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
 		}
 		defs = append(defs, def)
 	}
-	if len(pkCols) > 1 {
+	if len(pkCols) > 1 || (len(pkCols) == 1 && !singleIntPK) {
 		quoted := make([]string, len(pkCols))
 		for i, c := range pkCols {
 			quoted[i], _ = identifier.ValidateAndQuote(c.Name)
@@ -155,8 +172,23 @@ func BuildCreateTable(spec domain.CreateTableSpec) (string, error) {
 	sqlText := fmt.Sprintf("CREATE TABLE %s (\n  %s\n)", table, strings.Join(defs, ",\n  "))
 	if spec.WithoutRowid {
 		sqlText += " WITHOUT ROWID"
+		if strict {
+			sqlText += ","
+		}
+	}
+	if strict {
+		sqlText += " STRICT"
 	}
 	return sqlText, nil
+}
+
+// isStrictType 判断列类型是否为 STRICT 表允许的类型（大小写不敏感）。
+func isStrictType(colType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(colType)) {
+	case "INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY":
+		return true
+	}
+	return false
 }
 
 // BuildCreateIndex 生成 CREATE INDEX 语句（V2.3）。
@@ -421,7 +453,9 @@ func renderColumnDef(c domain.ColumnSpec, columnPK bool) (string, error) {
 		}
 		parts = append(parts, pk)
 	}
-	if c.NotNull && !c.PrimaryKey {
+	// 显式声明的 NOT NULL 对主键列同样要保留：SQLite 的非 INTEGER 主键列
+	// （及未声明 NOT NULL 的 INTEGER 主键）默认是允许 NULL 的
+	if c.NotNull {
 		parts = append(parts, "NOT NULL")
 	}
 	if c.Unique && !columnPK {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/xuri/excelize/v2"
@@ -158,5 +159,78 @@ func TestImport(t *testing.T) {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 3 {
 		t.Errorf("失败后应整体回滚: %d %v", n, err)
+	}
+}
+
+// 回归：带数字格式（千分位 / 日期 / 百分比）的单元格曾被读成 Excel 的"显示值"
+// （"1,234.50"、"01-05-24"、"12.34%"）——TEXT 列存进格式化文本，数值列被 SQLite
+// 按前导数字截断成 1 或 0。预览与导入都必须读原始值。
+func TestFormattedCellsReadRawValues(t *testing.T) {
+	f := excelize.NewFile()
+	sheet := f.GetSheetName(0)
+	style := func(numFmt int) int {
+		t.Helper()
+		id, err := f.NewStyle(&excelize.Style{NumFmt: numFmt})
+		if err != nil {
+			t.Fatalf("创建样式失败: %v", err)
+		}
+		return id
+	}
+	// 内置格式：4 = #,##0.00，14 = mm-dd-yy（日期），10 = 0.00%
+	cells := map[string]struct {
+		value  any
+		numFmt int
+	}{
+		"A2": {1234.5, 4},
+		"B2": {45296, 14},
+		"C2": {0.1234, 10},
+	}
+	for col, title := range map[string]string{"A1": "amount", "B1": "day", "C1": "ratio"} {
+		if err := f.SetCellValue(sheet, col, title); err != nil {
+			t.Fatalf("写入表头失败: %v", err)
+		}
+	}
+	for cell, c := range cells {
+		if err := f.SetCellValue(sheet, cell, c.value); err != nil {
+			t.Fatalf("写入单元格失败: %v", err)
+		}
+		if err := f.SetCellStyle(sheet, cell, cell, style(c.numFmt)); err != nil {
+			t.Fatalf("设置样式失败: %v", err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "formatted.xlsx")
+	if err := f.SaveAs(path); err != nil {
+		t.Fatalf("保存测试工作簿失败: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("关闭工作簿失败: %v", err)
+	}
+	want := []string{"1234.5", "45296", "0.1234"}
+
+	p, err := Parse(path, "", true)
+	if err != nil {
+		t.Fatalf("Parse 失败: %v", err)
+	}
+	if len(p.Rows) != 1 || !reflect.DeepEqual(p.Rows[0], want) {
+		t.Errorf("带格式单元格应读原始值: %v，期望 %v", p.Rows, want)
+	}
+
+	db := openDB(t)
+	if _, err := db.Exec(`CREATE TABLE fmt (amount TEXT, day TEXT, ratio REAL)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	if _, err := Import(context.Background(), db, tabular.ImportRequest{
+		Path: path, Table: "fmt", HasHeader: true,
+		Mapping: []string{"amount", "day", "ratio"},
+	}); err != nil {
+		t.Fatalf("Import 失败: %v", err)
+	}
+	var amount, day string
+	var ratio float64
+	if err := db.QueryRow(`SELECT amount, day, ratio FROM fmt`).Scan(&amount, &day, &ratio); err != nil {
+		t.Fatalf("读取导入结果失败: %v", err)
+	}
+	if amount != "1234.5" || day != "45296" || ratio != 0.1234 {
+		t.Errorf("导入值被格式化污染: amount=%q day=%q ratio=%v", amount, day, ratio)
 	}
 }

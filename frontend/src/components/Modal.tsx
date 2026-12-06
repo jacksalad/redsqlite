@@ -19,14 +19,17 @@ export function Modal({ title, onClose, children, footer, width = 520 }: ModalPr
   // 父组件重渲染换新的 onClose 不会把本弹窗挪到栈顶
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const overlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const item = { close: () => closeRef.current() };
     escStack.push(item);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && escStack[escStack.length - 1] === item) {
-        closeRef.current();
-      }
+      if (e.key !== "Escape" || escStack[escStack.length - 1] !== item) return;
+      // 所在 Tab 被切走的弹窗不可见（Tab 保活：页面还在，只是 display:none），
+      // 不响应 Esc——否则它会替当前 Tab 吃掉按键
+      if (!overlayRef.current?.getClientRects().length) return;
+      closeRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -37,7 +40,7 @@ export function Modal({ title, onClose, children, footer, width = 520 }: ModalPr
   }, []);
 
   return (
-    <div className="modal-overlay">
+    <div className="modal-overlay" ref={overlayRef}>
       <div className="modal" style={{ width }} role="dialog" aria-modal="true">
         <div className="modal-header">
           <span className="modal-title">{title}</span>

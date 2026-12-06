@@ -457,3 +457,83 @@ func TestBuildCreateIndex(t *testing.T) {
 		}
 	}
 }
+
+// 单列主键只有精确 INTEGER 才渲染为列级（rowid 别名），其余类型必须渲染表级
+// PRIMARY KEY；两边都不渲染会静默丢掉主键。主键列显式声明的 NOT NULL 同样不能丢。
+func TestBuildCreateTableSingleNonIntegerPK(t *testing.T) {
+	for _, ty := range []string{"INT", "BIGINT", "TEXT", "BLOB", "REAL", "INTEGER"} {
+		sqlText, err := BuildCreateTable(domain.CreateTableSpec{
+			Table: "t",
+			Columns: []domain.ColumnSpec{
+				{Name: "id", Type: ty, PrimaryKey: true, NotNull: true},
+				{Name: "v", Type: "TEXT"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("类型 %s 不应报错: %v", ty, err)
+		}
+		got := strings.Join(strings.Fields(sqlText), " ")
+		if !strings.Contains(got, `"id" `+ty+" NOT NULL") && !strings.Contains(got, `"id" `+ty+" PRIMARY KEY NOT NULL") {
+			t.Errorf("类型 %s：主键列的 NOT NULL 被丢弃: %s", ty, got)
+		}
+		if ty == "INTEGER" {
+			if !strings.Contains(got, `"id" INTEGER PRIMARY KEY`) {
+				t.Errorf("类型 %s：应渲染列级主键: %s", ty, got)
+			}
+			continue
+		}
+		if !strings.Contains(got, `PRIMARY KEY ("id")`) {
+			t.Errorf("类型 %s：单列主键未渲染为表级 PRIMARY KEY: %s", ty, got)
+		}
+	}
+}
+
+// STRICT 表选项由表重建专用入口渲染（建表规格是前端绑定模型，不为此加字段）；
+// STRICT 表的列类型只能是 SQLite 允许的五种 + ANY，必须在生成 DDL 前拒绝。
+func TestBuildCreateTableStrict(t *testing.T) {
+	base := func(ty string) domain.CreateTableSpec {
+		return domain.CreateTableSpec{Table: "t", Columns: []domain.ColumnSpec{
+			{Name: "id", Type: "INTEGER", PrimaryKey: true},
+			{Name: "name", Type: ty, NotNull: true},
+		}}
+	}
+
+	// 普通入口不带 STRICT
+	sqlText, err := BuildCreateTable(base("TEXT"))
+	if err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	if strings.Contains(sqlText, "STRICT") {
+		t.Errorf("普通建表不应带 STRICT: %s", sqlText)
+	}
+
+	sqlText, err = BuildCreateTableStrict(base("TEXT"))
+	if err != nil {
+		t.Fatalf("STRICT 建表失败: %v", err)
+	}
+	if !strings.HasSuffix(sqlText, ") STRICT") {
+		t.Errorf("STRICT 应作为表选项跟在建表语句末尾: %s", sqlText)
+	}
+
+	// WITHOUT ROWID 与 STRICT 并存：逗号分隔
+	wr := base("TEXT")
+	wr.WithoutRowid = true
+	sqlText, err = BuildCreateTableStrict(wr)
+	if err != nil {
+		t.Fatalf("STRICT + WITHOUT ROWID 建表失败: %v", err)
+	}
+	if !strings.HasSuffix(sqlText, ") WITHOUT ROWID, STRICT") {
+		t.Errorf("WITHOUT ROWID 与 STRICT 应逗号分隔: %s", sqlText)
+	}
+
+	for _, ty := range []string{"INT", "integer", "Real", "text", "BLOB", "any", " INTEGER "} {
+		if _, err := BuildCreateTableStrict(base(ty)); err != nil {
+			t.Errorf("类型 %q 在 STRICT 表中合法，却报错: %v", ty, err)
+		}
+	}
+	for _, ty := range []string{"VARCHAR(20)", "NUMERIC", "STRING", "DATETIME", ""} {
+		if _, err := BuildCreateTableStrict(base(ty)); err == nil || !strings.Contains(err.Error(), "STRICT") {
+			t.Errorf("类型 %q 在 STRICT 表中非法，应被拒绝，实际 err=%v", ty, err)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -1010,5 +1011,109 @@ func TestExecRedesignPlanChunked(t *testing.T) {
 	}
 	if len(callbacks) != 1 || callbacks[0] != 2 {
 		t.Fatalf("WITHOUT ROWID 进度回调错误: %v", callbacks)
+	}
+}
+
+// PRAGMA table_info 的 dflt_value 必须回填到 ColumnInfo.DefaultValue：结构页的
+// 默认值列与表重建弹窗的默认值回填都依赖它（缺失会让重建静默抹掉全部默认值）。
+func TestGetTableColumnsDefaultValue(t *testing.T) {
+	store, conn := newTestStore(t)
+	db, _ := store.DB(conn)
+	if _, err := db.Exec(`CREATE TABLE d (
+		a INTEGER DEFAULT 42, b TEXT DEFAULT 'x''y', c REAL DEFAULT (round(1.5, 1)),
+		e TEXT DEFAULT CURRENT_TIMESTAMP, f BLOB DEFAULT x'00ff', g TEXT)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	cols, err := NewSchemaRepository(store, conn).GetTableColumns("d")
+	if err != nil {
+		t.Fatalf("读取字段失败: %v", err)
+	}
+	// dflt_value 为建表语句里的原文；括号表达式默认值不带最外层括号（SQLite 行为）
+	want := map[string]any{
+		"a": "42", "b": "'x''y'", "c": "round(1.5, 1)",
+		"e": "CURRENT_TIMESTAMP", "f": "x'00ff'", "g": nil,
+	}
+	if len(cols) != len(want) {
+		t.Fatalf("字段数不符: %d", len(cols))
+	}
+	for _, c := range cols {
+		if c.DefaultValue != want[c.Name] {
+			t.Errorf("列 %s DefaultValue = %#v，期望 %#v", c.Name, c.DefaultValue, want[c.Name])
+		}
+	}
+}
+
+// PRAGMA index_xinfo 的每列排序选项（DESC / COLLATE）必须随 IndexFull 返回：
+// 表重建按列重生成索引时要靠它们还原（否则 COLLATE NOCASE / DESC 被抹掉）。
+func TestGetTableIndexesFullColumnOptions(t *testing.T) {
+	store, conn := newTestStore(t)
+	db, _ := store.DB(conn)
+	if _, err := db.Exec(`CREATE TABLE opt (a TEXT, b INT, c TEXT);
+		CREATE INDEX i_opt ON opt(a COLLATE NOCASE DESC, b DESC, c);
+		CREATE UNIQUE INDEX u_opt ON opt(c COLLATE RTRIM);`); err != nil {
+		t.Fatalf("建索引失败: %v", err)
+	}
+	indexes, err := NewSchemaRepository(store, conn).GetTableIndexesFull("opt")
+	if err != nil {
+		t.Fatalf("读取索引失败: %v", err)
+	}
+	want := map[string]struct {
+		cols  []string
+		descs []bool
+		colls []string
+	}{
+		"i_opt": {[]string{"a", "b", "c"}, []bool{true, true, false}, []string{"NOCASE", "BINARY", "BINARY"}},
+		"u_opt": {[]string{"c"}, []bool{false}, []string{"RTRIM"}},
+	}
+	if len(indexes) != len(want) {
+		t.Fatalf("索引数不符: %+v", indexes)
+	}
+	for _, idx := range indexes {
+		w, ok := want[idx.Name]
+		if !ok {
+			t.Fatalf("意外索引 %q", idx.Name)
+		}
+		if !reflect.DeepEqual(idx.Cols, w.cols) || !reflect.DeepEqual(idx.ColDescs, w.descs) ||
+			!reflect.DeepEqual(idx.ColColls, w.colls) {
+			t.Errorf("%s = 列 %v 降序 %v 排序规则 %v，期望 %v %v %v",
+				idx.Name, idx.Cols, idx.ColDescs, idx.ColColls, w.cols, w.descs, w.colls)
+		}
+		if idx.HasExpression {
+			t.Errorf("%s 不应被判为表达式索引", idx.Name)
+		}
+	}
+}
+
+// 表重建靠 PRAGMA table_list 区分普通表 / 虚拟表 / 影子表，并读取 STRICT 标记：
+// 虚拟表（如 R-Tree）没有隐藏列，不查类别会被当成普通表重建成空壳。
+func TestGetTableMeta(t *testing.T) {
+	store, conn := newTestStore(t)
+	db, _ := store.DB(conn)
+	if _, err := db.Exec(`
+		CREATE TABLE plain (a TEXT);
+		CREATE TABLE meta_strict (a TEXT) STRICT;
+		CREATE TABLE meta_wr (k TEXT PRIMARY KEY, v REAL) WITHOUT ROWID, STRICT;
+		CREATE VIRTUAL TABLE meta_rt USING rtree(id, minX, maxX);`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	repo := NewSchemaRepository(store, conn)
+	want := map[string]struct {
+		kind   string
+		strict bool
+	}{
+		"plain":        {"table", false},
+		"meta_strict":  {"table", true},
+		"meta_wr":      {"table", true},
+		"meta_rt":      {"virtual", false},
+		"meta_rt_node": {"shadow", false},
+	}
+	for table, w := range want {
+		meta, err := repo.GetTableMeta(table)
+		if err != nil {
+			t.Fatalf("读取 %s 类别失败: %v", table, err)
+		}
+		if meta.Kind != w.kind || meta.Strict != w.strict {
+			t.Errorf("%s = %+v，期望 kind=%s strict=%v", table, meta, w.kind, w.strict)
+		}
 	}
 }

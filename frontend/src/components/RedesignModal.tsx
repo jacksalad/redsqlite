@@ -230,8 +230,8 @@ export function RedesignModal({
         <div className="op-form">
           <p className="muted small">
             重建通过"建新表 → 拷数据 → 删旧改名 → 重建索引/触发器"完成，单事务执行，
-            任一步失败整体回滚，大数据量分块拷贝并实时回报进度；
-            含 CHECK/COLLATE/生成列的表暂不支持（复合外键已支持）。
+            任一步失败整体回滚，大数据量分块拷贝并实时回报进度；依赖本表的视图会先删除、
+            重建后按原文恢复。含 CHECK/列级 COLLATE/生成列的表与虚拟表暂不支持（复合外键已支持）。
           </p>
           <label className="op-field">
             新表名（可选，留空保持不变；被外键/触发器/视图引用的表不可改名）

@@ -417,6 +417,16 @@ body {
   color: var(--text-dim);
 }
 
+/* ---------- Tab 保活（切换不卸载，只显示激活的） ---------- */
+.tab-pane {
+  /* 不产生盒子：页面仍是 .content 的直接 flex 子项，布局与没有包装层时一致 */
+  display: contents;
+}
+
+.tab-pane.hidden {
+  display: none;
+}
+
 /* ---------- 页面通用 ---------- */
 .page {
   display: flex;

@@ -45,7 +45,7 @@ func Setup(appVersion string) (func(), error) {
 		return func() {}, fmt.Errorf("打开日志文件失败: %w", err)
 	}
 
-	handler := slog.NewTextHandler(io.MultiWriter(os.Stdout, f), &slog.HandlerOptions{
+	handler := slog.NewTextHandler(newSink(f, os.Stdout), &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})
 	slog.SetDefault(slog.New(handler))
@@ -65,6 +65,21 @@ func Setup(appVersion string) (func(), error) {
 
 func stdoutLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+// newSink 组合日志文件与控制台输出。控制台是尽力而为的：windowsgui 构建
+// （无控制台）下 stdout 句柄无效，而 io.MultiWriter 遇到写失败就返回、不再写
+// 后面的 writer——裸 stdout 排在前面时，日志文件会一行都写不进去。
+func newSink(f *os.File, console io.Writer) io.Writer {
+	return io.MultiWriter(bestEffortWriter{console}, f)
+}
+
+// bestEffortWriter 忽略底层写错误，始终向上报告全部写入成功。
+type bestEffortWriter struct{ w io.Writer }
+
+func (b bestEffortWriter) Write(p []byte) (int, error) {
+	_, _ = b.w.Write(p)
+	return len(p), nil
 }
 
 func logDir() (string, error) {

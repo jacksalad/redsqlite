@@ -30,7 +30,7 @@ import { formatSql } from "../utils/sqlFormat";
 import { useResolvedTheme } from "../utils/theme";
 
 /** SQL 查询页（文档 5.2 / 6.5）。支持多语句：分号拆分、事务执行、逐条结果（V1.2）。 */
-export function QueryPage({ tab }: { tab: Tab }) {
+export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
   const connId = tab.connId;
   const resolvedTheme = useResolvedTheme();
   const setTabSql = useTabsStore((s) => s.setTabSql);
@@ -168,10 +168,10 @@ export function QueryPage({ tab }: { tab: Tab }) {
     void run(statements);
   }, [sqlText, run]);
 
-  // Ctrl+Enter 执行 / Ctrl+L 清空（文档 5.2 快捷键）
+  // Ctrl+Enter 执行 / Ctrl+L 清空（文档 5.2 快捷键）。
+  // Tab 保活后所有查询页都常驻监听，只有激活页可以响应
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const active = useTabsStore.getState().activeId === tab.id;
       if (!active) return;
       if (e.ctrlKey && e.key === "Enter") {
         e.preventDefault();
@@ -188,7 +188,7 @@ export function QueryPage({ tab }: { tab: Tab }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, tryRun, sqlText]);
+  }, [tab.id, active, tryRun, sqlText]);
 
   const cancel = async () => {
     cancelRequested.current = true;

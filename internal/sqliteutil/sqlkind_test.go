@@ -2,6 +2,7 @@ package sqliteutil
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +36,17 @@ func TestClassify(t *testing.T) {
 		{"update t set a=1", KindExec},
 		{"DELETE FROM t", KindExec},
 		{"CREATE TABLE t(a)", KindExec},
+		// WITH 之后的写入语句同样是写入：按查询执行会改了数据，前端却不按写入反馈/刷新
+		{"WITH c AS (SELECT 1) DELETE FROM t", KindExec},
+		{"WITH c AS (SELECT 1) UPDATE t SET a=1 WHERE 1", KindExec},
+		{"WITH c AS (SELECT 1) INSERT INTO t VALUES (1)", KindExec},
+		{"WITH c AS (SELECT 1) REPLACE INTO t VALUES (1)", KindExec},
+		{"WITH a AS (SELECT 1), b AS (SELECT 2) DELETE FROM t", KindExec},
+		{"WITH c AS (SELECT 1) VALUES (1)", KindQuery},
+		// 子查询里的 WITH 不是语句级 CTE
+		{"SELECT * FROM (WITH z AS (SELECT 1) SELECT * FROM z)", KindQuery},
+		// CTE 括号不闭合：语句无效
+		{"WITH c AS (SELECT 1", KindInvalid},
 		{"", KindInvalid},
 	}
 	for _, c := range cases {
@@ -97,6 +109,37 @@ func TestAnalyzeDangerous(t *testing.T) {
 		{"VACUUM", true, "VACUUM"},
 		{"ALTER TABLE t ADD COLUMN c", true, "ALTER"},
 		{"-- DROP TABLE x\nSELECT 1", false, ""},
+
+		// 大小写：关键字比较必须忽略大小写
+		{"insert or replace into t values (1)", true, "REPLACE"},
+		{"Insert Or Replace Into t Values (1)", true, "REPLACE"},
+		{"INSERT OR REPLACE INTO t VALUES (1)", true, "REPLACE"},
+		{"INSERT INTO t VALUES (1)", false, ""},
+		// REPLACE INTO 是 INSERT OR REPLACE 的别名，此前不被识别
+		{"REPLACE INTO t VALUES (1)", true, "REPLACE"},
+		{"replace into t values (1)", true, "REPLACE"},
+
+		// WITH 开头的语句：CTE 只为主语句供数，危险的是 CTE 之后的主语句
+		{"WITH x AS (SELECT 1) DELETE FROM users", true, "WHERE"},
+		{"with x as (select 1) delete from users", true, "WHERE"},
+		{"WITH x AS (SELECT 1) UPDATE users SET a = 1", true, "WHERE"},
+		{"WITH x AS (SELECT 1) DELETE FROM users WHERE id = 1", true, "删除"},
+		{"WITH x AS (SELECT 1) UPDATE users SET a = 1 WHERE id = 2", false, ""},
+		{"WITH x AS (SELECT 1) INSERT OR REPLACE INTO t VALUES (1)", true, "REPLACE"},
+		{"WITH x AS (SELECT 1) REPLACE INTO t VALUES (1)", true, "REPLACE"},
+		// CTE 体内的 WHERE 不是主语句的顶层条件
+		{"WITH x AS (SELECT * FROM t WHERE id = 1) DELETE FROM users", true, "WHERE"},
+		// 多个 CTE / 递归 / 显式列名 / MATERIALIZED 变体
+		{"WITH a AS (SELECT 1), b AS (SELECT 2) DELETE FROM users", true, "WHERE"},
+		{"WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt LIMIT 10) DELETE FROM users", true, "WHERE"},
+		{"WITH x AS NOT MATERIALIZED (SELECT 1) UPDATE users SET a = 1", true, "WHERE"},
+		{"WITH x AS MATERIALIZED (SELECT 1) DELETE FROM users", true, "WHERE"},
+		{"WITH x(a, b) AS (VALUES (1, 2)), y AS (SELECT 1 WHERE 1) DELETE FROM users", true, "WHERE"},
+		{`WITH x AS (SELECT ')' AS c, (SELECT 1) AS d) DELETE FROM users`, true, "WHERE"},
+		// 纯查询的 CTE 仍然安全；子查询里的 WITH 不是语句级 CTE
+		{"WITH x AS (SELECT 1) SELECT * FROM x", false, ""},
+		{"WITH x(a, b) AS (VALUES (1, 2)) SELECT * FROM x", false, ""},
+		{"SELECT * FROM (WITH z AS (SELECT 1) SELECT * FROM z)", false, ""},
 	}
 	for _, c := range cases {
 		rep := AnalyzeDangerous(c.in)
@@ -104,8 +147,8 @@ func TestAnalyzeDangerous(t *testing.T) {
 			t.Errorf("AnalyzeDangerous(%q).Dangerous = %v, want %v (reason=%s)", c.in, rep.Dangerous, c.danger, rep.Reason)
 			continue
 		}
-		if c.contains != "" && rep.Reason == "" {
-			t.Errorf("AnalyzeDangerous(%q) 缺少原因说明", c.in)
+		if c.contains != "" && !strings.Contains(rep.Reason, c.contains) {
+			t.Errorf("AnalyzeDangerous(%q) 原因 %q 应包含 %q", c.in, rep.Reason, c.contains)
 		}
 	}
 }
@@ -123,6 +166,8 @@ func TestSplitStatements(t *testing.T) {
 		{"-- comment\nSELECT 1; /* ; */ SELECT 2", []string{"SELECT 1", "SELECT 2"}},
 		{"SELECT 'it''s;ok'; SELECT 3", []string{"SELECT 'it''s;ok'", "SELECT 3"}},
 		{"SELECT \"a;b\" FROM t", []string{`SELECT "a;b" FROM t`}},
+		// 方括号标识符内的分号同样不是语句边界
+		{"SELECT [a;b] FROM t", []string{"SELECT [a;b] FROM t"}},
 	}
 	for _, c := range cases {
 		got := SplitStatements(c.in)
@@ -177,5 +222,78 @@ func TestIsTransactionControl(t *testing.T) {
 		if IsTransactionControl(s) {
 			t.Errorf("IsTransactionControl(%q) 应为 false", s)
 		}
+	}
+}
+
+// 触发器体内的分号不是语句边界，CREATE TRIGGER 必须整体成一条语句：
+// 否则单条执行被判成多语句、多语句执行被拆碎，SQL 页无法创建触发器。
+const triggerWithBody = "CREATE TRIGGER trg AFTER INSERT ON t BEGIN " +
+	"INSERT INTO log(msg) VALUES ('new'); UPDATE c SET n = n + 1; END"
+
+// squashLines 把空白折叠为单个空格（stripComments 会把注释替换成一个空格）。
+func squashSpace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func TestSplitStatementsTrigger(t *testing.T) {
+	triggerCaseBody := "CREATE TRIGGER trg BEFORE UPDATE ON t FOR EACH ROW " +
+		"WHEN (CASE WHEN new.a > 0 THEN 1 ELSE 0 END) = 1 BEGIN " +
+		"UPDATE t SET b = CASE WHEN new.a = 1 THEN 'END' ELSE 'end' END, " +
+		"c = CASE new.a WHEN 2 THEN 'x' ELSE 'y' END WHERE a = new.a; END"
+	cases := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{"单条触发器", triggerWithBody + ";", []string{triggerWithBody}},
+		{"小写关键字", "create trigger trg after insert on t begin insert into log values (1); delete from log where id = 1; end",
+			[]string{"create trigger trg after insert on t begin insert into log values (1); delete from log where id = 1; end"}},
+		{"TEMP TRIGGER", "CREATE TEMP TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2",
+			[]string{"CREATE TEMP TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END", "SELECT 2"}},
+		{"触发器前有语句", "CREATE TABLE t (a);\n" + triggerWithBody, []string{"CREATE TABLE t (a)", triggerWithBody}},
+		{"触发器后有语句", triggerWithBody + ";\nINSERT INTO t VALUES (1); SELECT 1;",
+			[]string{triggerWithBody, "INSERT INTO t VALUES (1)", "SELECT 1"}},
+		{"两个触发器", triggerWithBody + "; " + strings.Replace(triggerWithBody, "trg", "trg2", 1),
+			[]string{triggerWithBody, strings.Replace(triggerWithBody, "trg", "trg2", 1)}},
+		{"WHEN 与体内含 CASE … END", triggerCaseBody, []string{triggerCaseBody}},
+		{"体内字符串含 END 与分号", "CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET note = 'the END; is here' WHERE 1; END",
+			[]string{"CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET note = 'the END; is here' WHERE 1; END"}},
+		{"名称是带引号的关键字", `CREATE TRIGGER "end" AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2`,
+			[]string{`CREATE TRIGGER "end" AFTER INSERT ON t BEGIN SELECT 1; END`, "SELECT 2"}},
+		{"体内注释", "CREATE TRIGGER trg AFTER INSERT ON t BEGIN -- a; b\n SELECT 1; /* ; */ SELECT 2; END",
+			[]string{"CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; SELECT 2; END"}},
+	}
+	for _, c := range cases {
+		got := SplitStatements(c.in)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: SplitStatements 得到 %d 条，期望 %d 条: %q", c.name, len(got), len(c.want), got)
+			continue
+		}
+		for i := range got {
+			if squashSpace(got[i]) != squashSpace(c.want[i]) {
+				t.Errorf("%s: 第 %d 条 = %q，期望 %q", c.name, i+1, got[i], c.want[i])
+			}
+		}
+	}
+}
+
+func TestTriggerStatementCountsAsSingle(t *testing.T) {
+	if n := CountStatements(triggerWithBody); n != 1 {
+		t.Errorf("CountStatements(触发器) = %d，期望 1", n)
+	}
+	if n := CountStatements(triggerWithBody + "; SELECT 1;"); n != 2 {
+		t.Errorf("CountStatements(触发器 + 语句) = %d，期望 2", n)
+	}
+	got, err := ValidateSingle(triggerWithBody + ";")
+	if err != nil {
+		t.Errorf("ValidateSingle(触发器) 不应报错: %v", err)
+	} else if squashSpace(got) != triggerWithBody {
+		t.Errorf("ValidateSingle(触发器) = %q", got)
+	}
+	if Classify(triggerWithBody) != KindExec {
+		t.Errorf("触发器 DDL 应归为写入类语句")
+	}
+	if IsTransactionControl(triggerWithBody) {
+		t.Errorf("触发器 DDL 不应被判为事务控制")
 	}
 }

@@ -3,6 +3,7 @@ package services
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 
@@ -121,6 +122,18 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	if typ != "table" {
 		return blocked(fmt.Sprintf("对象 %q 不是表，无法重设计", rd.Table))
 	}
+	// 虚拟表（FTS/R-Tree 等）的结构由虚拟表模块定义：有的没有隐藏列、躲得过"生成列"
+	// 检查，会被当成普通表重建成空壳；影子表由虚拟表模块维护，单独改结构会破坏虚拟表
+	meta, err := b.schema.GetTableMeta(rd.Table)
+	if err != nil {
+		return domain.RedesignPreview{}, plan, err
+	}
+	switch meta.Kind {
+	case "virtual":
+		return blocked(fmt.Sprintf("%q 是虚拟表，结构由虚拟表模块定义，无法重设计", rd.Table))
+	case "shadow":
+		return blocked(fmt.Sprintf("%q 是虚拟表的影子表，由虚拟表模块维护，不能单独修改结构", rd.Table))
+	}
 
 	// ---------- 收集现状 ----------
 	ddl, err := b.schema.GetObjectSQL(rd.Table)
@@ -143,18 +156,27 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	if err != nil {
 		return domain.RedesignPreview{}, plan, err
 	}
-	// 其他表上引用了本表的触发器：RENAME 阶段 SQLite 会重解析全库触发器，
-	// 这些触发器在"DROP 旧表 → RENAME 回原名"窗口内悬空 → 必须一并先删后建
 	allSchema, err := b.schema.GetSchema()
 	if err != nil {
 		return domain.RedesignPreview{}, plan, err
+	}
+	// 依赖视图（直接或经其他视图间接引用本表）：DROP TABLE 后它们悬空，RENAME 阶段
+	// SQLite 重解析全库视图会因此失败 → 必须先删，RENAME 后按依赖序按原文重建
+	depViews := dependentViews(allSchema.Views, rd.Table)
+	// 其他表上引用了本表的触发器：RENAME 阶段 SQLite 会重解析全库触发器，
+	// 这些触发器在"DROP 旧表 → RENAME 回原名"窗口内悬空 → 必须一并先删后建。
+	// 挂在依赖视图上的触发器（DROP VIEW 会连带删除）与引用了依赖视图的触发器同理
+	depViewNames := make(map[string]bool, len(depViews))
+	for _, v := range depViews {
+		depViewNames[v.Name] = true
 	}
 	var refTriggers []domain.TriggerInfo
 	for _, tr := range allSchema.Triggers {
 		if tr.Table == rd.Table {
 			continue
 		}
-		if repository.ContainsIdentifier(tr.SQL, rd.Table) {
+		if repository.ContainsIdentifier(tr.SQL, rd.Table) || depViewNames[tr.Table] ||
+			mentionsAnyView(tr.SQL, depViews) {
 			refTriggers = append(refTriggers, tr)
 		}
 	}
@@ -169,10 +191,14 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		return blocked("表含生成列（表达式仅存于建表语句中），暂不支持重建")
 	}
 	upperDDL := strings.ToUpper(ddl)
-	for _, word := range []string{"CHECK", "COLLATE"} {
-		if repositoryContainsWord(upperDDL, word) {
-			return blocked(fmt.Sprintf("建表语句包含 %s 约束（无法从系统表还原），暂不支持重建", word))
-		}
+	if repositoryContainsWord(upperDDL, "CHECK") {
+		return blocked(fmt.Sprintf("建表语句包含 %s 约束（无法从系统表还原），暂不支持重建", "CHECK"))
+	}
+	// 列级 COLLATE 是列的固有属性（决定该列所有比较与排序），系统表里没有记录、
+	// 重建必然丢失；表级 UNIQUE (...) 内的 COLLATE 只作用于该唯一约束，
+	// 可由索引元数据还原（见"重建索引"），不在此阻断
+	if collateOutsideTableUnique(ddl) {
+		return blocked(fmt.Sprintf("建表语句包含 %s 约束（无法从系统表还原），暂不支持重建", "COLLATE"))
 	}
 
 	// ---------- 列清单校验与映射 ----------
@@ -231,6 +257,20 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		return blocked("表至少要保留一个字段")
 	}
 	anyColumnChange := len(renamed) > 0 || len(dropped) > 0
+
+	// 依赖视图只能按原文重建：引用了被改名/删除的列就无法恢复 → 预览期阻断
+	for _, v := range depViews {
+		for old := range renamed {
+			if repository.ContainsIdentifier(v.SQL, old) {
+				return blocked(fmt.Sprintf("视图 %q 引用了改名的列 %q，请先删除该视图", v.Name, old))
+			}
+		}
+		for old := range dropped {
+			if repository.ContainsIdentifier(v.SQL, old) {
+				return blocked(fmt.Sprintf("视图 %q 引用了被删除的列 %q，请先删除该视图", v.Name, old))
+			}
+		}
+	}
 
 	// 新表名
 	finalTable := strings.TrimSpace(rd.NewTable)
@@ -405,11 +445,19 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		tempName = fmt.Sprintf("%s_%d", redesignTempPrefix+rd.Table[:min(90, len(rd.Table))], i)
 	}
 
-	createSQL, err := schemadsl.BuildCreateTable(domain.CreateTableSpec{
+	// STRICT 表必须重建成 STRICT（否则被悄悄放宽成普通表）；非法列类型由 schemadsl 拒绝
+	createSpec := domain.CreateTableSpec{
 		Table: tempName, Columns: specCols, ForeignKeys: fkSpecs, WithoutRowid: withoutRowid,
-	})
+	}
+	createSQL, err := schemadsl.BuildCreateTable(createSpec)
 	if err != nil {
 		return blocked(err.Error())
+	}
+	if meta.Strict {
+		createSQL, err = schemadsl.BuildCreateTableStrict(createSpec)
+		if err != nil {
+			return blocked(err.Error())
+		}
 	}
 
 	// ---------- 拷数据 ----------
@@ -475,17 +523,35 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		droppedTriggerNames[tr.Name] = true
 		statements = append(statements, "DROP TRIGGER "+identifier.Quote(tr.Name))
 	}
+	// 依赖视图逆依赖序删除（依赖者先删，删被依赖者时它上面没有悬空对象）
+	for i := len(depViews) - 1; i >= 0; i-- {
+		statements = append(statements, "DROP VIEW "+identifier.Quote(depViews[i].Name))
+	}
 	statements = append(statements,
 		fmt.Sprintf("DROP TABLE %s", tableQ),
 		fmt.Sprintf("ALTER TABLE %s RENAME TO %s", tempQ, finalQ),
 	)
+	// RENAME 之后先恢复视图（被依赖者在前），索引与触发器在其后重建
+	for _, v := range depViews {
+		statements = append(statements, v.SQL)
+	}
 
 	// ---------- 重建索引 ----------
+	// 表未改名且没有列改名/删除时，索引按原文重建（逐字保留全部选项）；否则按映射后的
+	// 列重生成——每列的 COLLATE / DESC 来自 PRAGMA index_xinfo，必须一并还原，
+	// 否则 a COLLATE NOCASE 的索引重建后不再命中大小写不敏感比较
+	tableRenamed := finalTable != rd.Table
 	var warnings []string
 	usedNames := map[string]bool{finalTable: true}
 	for _, idx := range indexes {
 		if idx.Origin == "pk" {
-			continue // WITHOUT ROWID 主键索引随表重建
+			// rowid 表的非 INTEGER 主键由 PRIMARY KEY 子句隐式建索引（WITHOUT ROWID 没有独立索引）。
+			// 主键列的 DESC 无法经建表规格表达，丢失会改变索引扫描方向 → 保守阻断
+			// （主键列的 COLLATE 已在前面按建表语句阻断）
+			if slices.Contains(idx.ColDescs, true) {
+				return blocked(fmt.Sprintf("主键 %q 带降序（DESC）选项，暂不支持重建", idx.Name))
+			}
+			continue
 		}
 		if idx.Origin == "c" {
 			if idx.Partial || idx.HasExpression {
@@ -496,25 +562,12 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 				statements = append(statements, idx.SQL) // 原文重建
 				continue
 			}
-			// 普通索引：按映射后的列重生成（支持改名）
-			qCols := make([]string, 0, len(idx.Cols))
-			ok := true
-			for _, c := range idx.Cols {
-				mapped := c
-				if n, isRenamed := renamed[c]; isRenamed {
-					mapped = n
-				}
-				if !finalNames[mapped] {
-					ok = false
-					break
-				}
-				q, err := identifier.ValidateAndQuote(mapped)
-				if err != nil {
-					ok = false
-					break
-				}
-				qCols = append(qCols, q)
+			// 普通索引：列与表都没改名时同样按原文重建，否则重生成（支持改名）
+			if !anyColumnChange && !tableRenamed {
+				statements = append(statements, idx.SQL)
+				continue
 			}
+			colList, ok := indexColumnList(idx, renamed, finalNames)
 			if !ok {
 				warnings = append(warnings, fmt.Sprintf("索引 %q 引用了被删除的列，将不再保留", idx.Name))
 				continue
@@ -524,36 +577,23 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 				unique = "UNIQUE "
 			}
 			statements = append(statements, fmt.Sprintf("CREATE %sINDEX %s ON %s (%s)",
-				unique, identifier.Quote(idx.Name), finalQ, strings.Join(qCols, ", ")))
+				unique, identifier.Quote(idx.Name), finalQ, colList))
 			continue
 		}
 		if idx.Origin == "u" {
 			if idx.Partial {
 				return blocked(fmt.Sprintf("唯一约束 %q 带部分索引 WHERE 子句，无法自动还原，暂不支持重建", idx.Name))
 			}
-			// 唯一约束 → 重生成为命名唯一索引
-			qCols := make([]string, 0, len(idx.Cols))
-			ok := true
-			for _, c := range idx.Cols {
-				mapped := c
-				if n, isRenamed := renamed[c]; isRenamed {
-					mapped = n
-				}
-				if !finalNames[mapped] {
-					ok = false
-					break
-				}
-				q, err := identifier.ValidateAndQuote(mapped)
-				if err != nil {
-					ok = false
-					break
-				}
-				qCols = append(qCols, q)
-			}
+			// 唯一约束 → 重生成为命名唯一索引（列的 COLLATE 一并带到索引上）
+			colList, ok := indexColumnList(idx, renamed, finalNames)
 			if !ok {
 				return blocked(fmt.Sprintf("唯一约束 %q 覆盖的列被删除，如需删除请先在 SQL 页手动处理", idx.Name))
 			}
-			name := uniqueIndexName(finalTable, idx.Cols)
+			mappedCols := make([]string, 0, len(idx.Cols))
+			for _, c := range idx.Cols {
+				mappedCols = append(mappedCols, nameOr(renamed[c], c))
+			}
+			name := uniqueIndexName(finalTable, mappedCols)
 			for i := 2; ; i++ {
 				exists, err := b.schema.NameExists(name)
 				if err != nil {
@@ -562,11 +602,11 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 				if !exists && !usedNames[name] {
 					break
 				}
-				name = fmt.Sprintf("%s_%d", uniqueIndexName(finalTable, idx.Cols), i)
+				name = fmt.Sprintf("%s_%d", uniqueIndexName(finalTable, mappedCols), i)
 			}
 			usedNames[name] = true
 			statements = append(statements, fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)",
-				identifier.Quote(name), finalQ, strings.Join(qCols, ", ")))
+				identifier.Quote(name), finalQ, colList))
 			warnings = append(warnings, fmt.Sprintf("唯一约束将重建为唯一索引 %s", name))
 		}
 	}
@@ -597,6 +637,13 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	}
 	if hadAutoincrement {
 		warnings = append(warnings, "AUTOINCREMENT 自增计数将重置（从当前最大值重新计）")
+	}
+	if len(depViews) > 0 {
+		names := make([]string, 0, len(depViews))
+		for _, v := range depViews {
+			names = append(names, v.Name)
+		}
+		warnings = append(warnings, "以下视图依赖本表，将先删除并在重建后按原文恢复："+strings.Join(names, "、"))
 	}
 	if len(pkCols) > 0 && pkChanged(cols, rd) {
 		warnings = append(warnings, "主键变更后如存在重复值或 NULL，重建将失败并整体回滚")
@@ -644,6 +691,183 @@ func maxFKID(byID map[int][]domain.ForeignKeyInfo) int {
 		}
 	}
 	return highest
+}
+
+// indexColumnList 生成索引的键列清单：列名按改名映射，并带上 PRAGMA index_xinfo
+// 记录的每列排序选项（COLLATE / DESC）。键列被删除时返回 false。
+func indexColumnList(idx repository.IndexFull, renamed map[string]string, finalNames map[string]bool) (string, bool) {
+	if len(idx.ColDescs) != len(idx.Cols) || len(idx.ColColls) != len(idx.Cols) {
+		return "", false
+	}
+	parts := make([]string, 0, len(idx.Cols))
+	for i, c := range idx.Cols {
+		mapped := nameOr(renamed[c], c)
+		if !finalNames[mapped] {
+			return "", false
+		}
+		q, err := identifier.ValidateAndQuote(mapped)
+		if err != nil {
+			return "", false
+		}
+		// BINARY 是默认排序规则，只有非默认的才显式写出
+		if coll := idx.ColColls[i]; coll != "" && !strings.EqualFold(coll, "BINARY") {
+			qColl, err := identifier.ValidateAndQuote(coll)
+			if err != nil {
+				return "", false
+			}
+			q += " COLLATE " + qColl
+		}
+		if idx.ColDescs[i] {
+			q += " DESC"
+		}
+		parts = append(parts, q)
+	}
+	return strings.Join(parts, ", "), true
+}
+
+// dependentViews 返回直接或间接引用 table 的视图，按依赖序排列（被依赖者在前）：
+// 先删时逆序执行、重建时正序执行。引用关系按 SQL 文本的完整词匹配（与触发器一致），
+// 误判只会让无关视图也被原样重建一次，不影响正确性。
+func dependentViews(views []domain.ViewInfo, table string) []domain.ViewInfo {
+	dep := []domain.ViewInfo{}
+	isDep := map[string]bool{}
+	// 闭包：反复扫描，直到没有新的视图因引用本表或已入选的视图而加入
+	for changed := true; changed; {
+		changed = false
+		for _, v := range views {
+			if isDep[v.Name] {
+				continue
+			}
+			if !repository.ContainsIdentifier(v.SQL, table) && !mentionsAnyView(v.SQL, dep) {
+				continue
+			}
+			isDep[v.Name] = true
+			dep = append(dep, v)
+			changed = true
+		}
+	}
+	// 拓扑排序（DFS 后序：v 依赖的视图先于 v 输出）。正在访问中的视图被再次遇到，
+	// 只可能是文本误判造成的互相引用（SQLite 不允许视图成环）——跳过即可
+	ordered := make([]domain.ViewInfo, 0, len(dep))
+	const (
+		unvisited, visiting, done = 0, 1, 2
+	)
+	state := map[string]int{}
+	var visit func(v domain.ViewInfo)
+	visit = func(v domain.ViewInfo) {
+		state[v.Name] = visiting
+		for _, other := range dep {
+			if state[other.Name] == unvisited && repository.ContainsIdentifier(v.SQL, other.Name) {
+				visit(other)
+			}
+		}
+		state[v.Name] = done
+		ordered = append(ordered, v)
+	}
+	for _, v := range dep {
+		if state[v.Name] == unvisited {
+			visit(v)
+		}
+	}
+	return ordered
+}
+
+// mentionsAnyView 判断 SQL 文本是否按"完整词"提到 views 中任一视图的名字。
+func mentionsAnyView(sqlText string, views []domain.ViewInfo) bool {
+	for _, v := range views {
+		if repository.ContainsIdentifier(sqlText, v.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// collateOutsideTableUnique 判断建表语句里是否出现表级 UNIQUE (...) 之外的 COLLATE。
+// 列级 COLLATE（name TEXT COLLATE NOCASE）决定该列所有比较与排序的规则，却不存在于
+// 任何系统表，重建必然丢失；表级 UNIQUE (...) 内的 COLLATE 只作用于该唯一约束，
+// 可由索引元数据还原。引号内的文本与注释不计。
+func collateOutsideTableUnique(ddl string) bool {
+	depth := 0       // 括号深度（表体 = 1，表级约束的列清单 = 2）
+	uniqueDepth := 0 // 所处表级 UNIQUE 括号的深度，0 表示不在其中
+	prev := ""       // 上一个单词（大写），用于识别 "UNIQUE ("
+	for i := 0; i < len(ddl); {
+		c := ddl[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			i = skipQuotedIdentifier(ddl, i)
+			prev = ""
+		case c == '-' && i+1 < len(ddl) && ddl[i+1] == '-':
+			for i < len(ddl) && ddl[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(ddl) && ddl[i+1] == '*':
+			i += 2
+			for i+1 < len(ddl) && !(ddl[i] == '*' && ddl[i+1] == '/') {
+				i++
+			}
+			i = min(i+2, len(ddl))
+		case c == '(':
+			depth++
+			if depth == 2 && prev == "UNIQUE" {
+				uniqueDepth = depth
+			}
+			prev = ""
+			i++
+		case c == ')':
+			if depth == uniqueDepth {
+				uniqueDepth = 0
+			}
+			depth--
+			prev = ""
+			i++
+		case isWordByte(c):
+			j := i
+			for j < len(ddl) && isWordByte(ddl[j]) {
+				j++
+			}
+			word := strings.ToUpper(ddl[i:j])
+			if word == "COLLATE" && uniqueDepth == 0 {
+				return true
+			}
+			prev = word
+			i = j
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		default:
+			prev = "" // 逗号、运算符等隔断后，上一个单词不再紧邻左括号
+			i++
+		}
+	}
+	return false
+}
+
+// skipQuotedIdentifier 跳过 ddl[i] 处引号开始的字符串字面量 / 引号标识符
+// （单引号、双引号、反引号以连续两个相同引号转义；[...] 以右方括号结束、无转义），
+// 返回结束引号之后的下标。
+func skipQuotedIdentifier(ddl string, i int) int {
+	quote := ddl[i]
+	i++
+	closing := quote
+	if quote == '[' {
+		closing = ']'
+	}
+	for i < len(ddl) {
+		if ddl[i] == closing {
+			if quote != '[' && i+1 < len(ddl) && ddl[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(ddl)
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		c >= 0x80
 }
 
 func uniqueIndexName(table string, cols []string) string {

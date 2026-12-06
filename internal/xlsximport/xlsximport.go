@@ -159,7 +159,9 @@ func rowIterator(rows *excelize.Rows, width *int) func() ([]string, error) {
 				}
 				return nil, io.EOF
 			}
-			cells, err := rows.Columns()
+			// 必须读原始值：不带 RawCellValue 时 excelize 返回"显示值"（千分位/日期/百分比
+			// 等数字格式的结果），且数值会按 15 位有效数字重排——导入的数据被格式污染
+			cells, err := rows.Columns(excelize.Options{RawCellValue: true})
 			if err != nil {
 				return nil, fmt.Errorf("读取工作表数据失败: %w", err)
 			}

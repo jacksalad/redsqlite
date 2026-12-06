@@ -14,9 +14,12 @@ import { FilterOp, type CellValue, type FilterCondition, type TableData, type Ta
 import { ROWID_COLUMN } from "../utils/constants";
 import { keyMapOfRow, keyOfRow } from "../utils/rowKeys";
 import { narrowRows } from "../utils/rows";
+import { useOnReactivate } from "../utils/useOnReactivate";
 
 interface TableDataPageProps {
   tab: Tab;
+  /** 所在 Tab 是否激活（Tab 保活：隐藏页不响应快捷键）。 */
+  active: boolean;
 }
 
 /** 游标/页码导航状态：cursor 为当前页起始游标，stack 为之前各页的起始游标。 */
@@ -47,7 +50,7 @@ function newCondition(): FilterCondition {
 }
 
 /** 表数据浏览与编辑页（文档 6.3 / 6.4）。默认顺序走游标分页，排序时回退页码分页。 */
-export function TableDataPage({ tab }: TableDataPageProps) {
+export function TableDataPage({ tab, active }: TableDataPageProps) {
   const connId = tab.connId;
   const table = tab.table!;
   const settings = useSettingsStore((s) => s.settings);
@@ -143,17 +146,25 @@ export function TableDataPage({ tab }: TableDataPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [table]);
 
-  // F5 刷新（文档 5.2）：按当前导航位置重取本页
+  // F5 刷新（文档 5.2）：按当前导航位置重取本页。Tab 保活后所有表页都常驻监听，
+  // 只有激活页可以响应，否则一次 F5 会把每个隐藏页都重取一遍
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "F5") {
+      if (e.key === "F5" && active) {
         e.preventDefault();
         void load();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [load]);
+  }, [load, active]);
+
+  // Tab 保活：切回本页时按当前位置重取，保证看到的是最新数据；正在编辑的单元格不打断
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  useOnReactivate(active, () => {
+    if (!editingRef.current) void load();
+  });
 
   // 生成的绑定类型把每行标为可空，统一过滤收窄（见 utils/rows）
   const rows = useMemo(() => narrowRows(data?.rows), [data]);

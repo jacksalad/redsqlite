@@ -156,12 +156,15 @@ export function DataGrid({
   }, [virtual]);
 
   // 行高按实际渲染行测量（单元格 nowrap 单行，行高一致）：偏差超过
-  // 0.5px 时校正，保证窗口定位与滚动条长度准确
+  // 0.5px 时校正，保证窗口定位与滚动条长度准确。
+  // 测到 0 说明网格当前不可见（Tab 保活的隐藏页是 display:none），此时保持上次测得的
+  // 行高——否则行高变 0 会让窗口切片为空，重新显示后没有行可测，网格永久空白
   useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el || !virtual) return;
     const tr = el.querySelector<HTMLTableRowElement>("tbody tr:not(.virt-spacer)");
-    if (tr && Math.abs(tr.offsetHeight - rowH) > 0.5) setRowH(tr.offsetHeight);
+    const measured = tr?.offsetHeight ?? 0;
+    if (measured > 0 && Math.abs(measured - rowH) > 0.5) setRowH(measured);
   });
 
   const colCount = columns.length + (selectable || showRowNumbers ? 1 : 0);

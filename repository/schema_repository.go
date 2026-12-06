@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/redjack/redsqlite/domain"
@@ -146,6 +147,9 @@ func (r *SchemaRepository) GetTableColumns(table string) ([]domain.ColumnInfo, e
 		}
 		c.NotNull = notNull == 1
 		c.PrimaryKey = pk > 0
+		// dflt_value 是建表语句里的默认值原文（'文本' / 42 / CURRENT_TIMESTAMP / (表达式)）：
+		// 结构页展示与表重建的默认值回填都依赖它
+		c.DefaultValue = defaultValue
 		columns = append(columns, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -268,20 +272,57 @@ func (r *SchemaRepository) HasRowidColumn(table string) bool {
 	return true
 }
 
+// TableMeta 是 PRAGMA table_list 对一张表的描述。
+type TableMeta struct {
+	Kind   string // table=普通表 / virtual=虚拟表 / shadow=虚拟表的影子表
+	Strict bool   // 是否 STRICT 表
+}
+
+// GetTableMeta 返回表的类别与 STRICT 标记，供表重建判断能否重设计。
+func (r *SchemaRepository) GetTableMeta(table string) (TableMeta, error) {
+	db, err := r.store.DB(r.connID)
+	if err != nil {
+		return TableMeta{}, err
+	}
+	quoted, err := identifier.ValidateAndQuote(table)
+	if err != nil {
+		return TableMeta{}, fmt.Errorf("表名非法: %w", err)
+	}
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_list(%s)", quoted))
+	if err != nil {
+		return TableMeta{}, fmt.Errorf("查询表类别失败: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		// 列序：schema, name, type, ncol, wr, strict（必须全收）
+		var schemaName, name, kind string
+		var ncol, withoutRowid, strict int
+		if err := rows.Scan(&schemaName, &name, &kind, &ncol, &withoutRowid, &strict); err != nil {
+			return TableMeta{}, fmt.Errorf("读取表类别失败: %w", err)
+		}
+		return TableMeta{Kind: kind, Strict: strict == 1}, nil
+	}
+	return TableMeta{}, rows.Err()
+}
+
 // ---------- V2.4 表重建支持 ----------
 
 // IndexFull 重建所需的完整索引信息（含 partial 标记与表达式列检测）。
 type IndexFull struct {
-	Name          string
-	Unique        bool
-	Origin        string // c=手动 / u=唯一约束 / pk=WITHOUT ROWID 主键
-	Partial       bool
-	SQL           string // sqlite_master 原文；自动索引为空
-	Cols          []string
-	HasExpression bool // index_info 中出现 cid<0（表达式/rowid 列）
+	Name    string
+	Unique  bool
+	Origin  string // c=手动 / u=唯一约束 / pk=主键约束的隐式索引
+	Partial bool
+	SQL     string // sqlite_master 原文；自动索引为空
+	Cols    []string
+	// ColDescs / ColColls 与 Cols 同序，是 PRAGMA index_xinfo 的每列排序选项：
+	// 按列重生成索引时必须还原
+	ColDescs      []bool   // 降序列
+	ColColls      []string // 列的排序规则（缺省 BINARY）
+	HasExpression bool     // 键列是表达式或显式 rowid（index_xinfo 中 cid<0）
 }
 
-// GetTableIndexesFull 返回表的全部索引（含 partial/表达式检测），供表重建决策。
+// GetTableIndexesFull 返回表的全部索引（含 partial/表达式检测与每列排序选项），供表重建决策。
 func (r *SchemaRepository) GetTableIndexesFull(table string) ([]IndexFull, error) {
 	db, err := r.store.DB(r.connID)
 	if err != nil {
@@ -316,7 +357,13 @@ func (r *SchemaRepository) GetTableIndexesFull(table string) ([]IndexFull, error
 		return nil, err
 	}
 
-	// 补充 sqlite_master 的 SQL 与索引列
+	// 补充 sqlite_master 的 SQL 与索引列（含每列排序选项）
+	type keyColumn struct {
+		seqno int
+		name  string
+		desc  bool
+		coll  string
+	}
 	for i := range out {
 		_ = db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name = ?`, out[i].Name).
 			Scan(&out[i].SQL)
@@ -324,22 +371,32 @@ func (r *SchemaRepository) GetTableIndexesFull(table string) ([]IndexFull, error
 		if err != nil {
 			continue
 		}
-		infoRows, err := db.Query(fmt.Sprintf("PRAGMA index_info(%s)", q))
+		infoRows, err := db.Query(fmt.Sprintf("PRAGMA index_xinfo(%s)", q))
 		if err != nil {
 			continue
 		}
+		var keys []keyColumn
 		for infoRows.Next() {
-			var seqno, cid int
-			var name sql.NullString
-			if err := infoRows.Scan(&seqno, &cid, &name); err == nil {
+			// 列序：seqno, cid, name, desc, coll, key（必须全收）。
+			// 辅助列（key=0，如 INCLUDE；rowid 表上还隐含一个 cid=-1 的 rowid 辅助列）
+			// 不是索引键，不参与重建；辅助列的 seqno 自成一序，故键列按 seqno 排序后输出。
+			var seqno, cid, isDesc, key int
+			var name, coll sql.NullString
+			if err := infoRows.Scan(&seqno, &cid, &name, &isDesc, &coll, &key); err == nil && key == 1 {
 				if cid < 0 {
-					out[i].HasExpression = true // 表达式列或 rowid
+					out[i].HasExpression = true // 键列是表达式或显式 rowid
 				} else if name.Valid {
-					out[i].Cols = append(out[i].Cols, name.String)
+					keys = append(keys, keyColumn{seqno, name.String, isDesc == 1, coll.String})
 				}
 			}
 		}
 		infoRows.Close()
+		sort.Slice(keys, func(a, b int) bool { return keys[a].seqno < keys[b].seqno })
+		for _, k := range keys {
+			out[i].Cols = append(out[i].Cols, k.name)
+			out[i].ColDescs = append(out[i].ColDescs, k.desc)
+			out[i].ColColls = append(out[i].ColColls, k.coll)
+		}
 	}
 	return out, nil
 }

@@ -8,10 +8,11 @@ import { RedesignModal } from "../components/RedesignModal";
 import { useTableOpFlow } from "../components/TableOpFlow";
 import { useConnectionsStore } from "../stores/connectionsStore";
 import { useTabsStore } from "../stores/tabsStore";
+import { useOnReactivate } from "../utils/useOnReactivate";
 import type { ColumnInfo, ForeignKeyInfo, TableOp, TableStructure, Tab } from "../types";
 
 /** 表结构页：字段、索引、DDL、行数与可编辑性；支持可视化结构编辑（V2.0）。 */
-export function StructurePage({ tab }: { tab: Tab }) {
+export function StructurePage({ tab, active }: { tab: Tab; active: boolean }) {
   const connId = tab.connId;
   const table = tab.table!;
   const [structure, setStructure] = useState<TableStructure | null>(null);
@@ -56,6 +57,9 @@ export function StructurePage({ tab }: { tab: Tab }) {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [table]);
+
+  // Tab 保活：切回本页时重取结构（其他 Tab 改过表结构后切回来不再是旧数据）
+  useOnReactivate(active, () => void load());
 
   const canEdit = !!structure && structure.editable && !structure.isView;
 
