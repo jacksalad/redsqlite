@@ -1,6 +1,11 @@
 # This file contains the configuration for this project.
 # When you update `info` or `fileAssociations`, run `wails3 task common:update:build-assets` to update the assets.
 # Note that this will overwrite any changes you have made to the assets.
+#
+# 注意：本项目不运行 `wails3 task common:update:build-assets`。Windows 的构建资源
+# （nsis/project.nsi、info.json、wails.exe.manifest）是手工维护的——中文安装界面、
+# 文件关联、版本信息都在里面，重新生成会把它们覆盖回模板。改版本号请按 AGENTS.md
+# 「常用命令」里列出的几处同步修改，这里的 info.version 顺手对齐即可。
 version: '3'
 
 # This information is used to generate the build assets.
@@ -11,24 +16,10 @@ info:
   description: "轻量 SQLite 桌面客户端" # The application description
   copyright: "© 2026 RedJACK" # Copyright text
   comments: "A lightweight SQLite desktop client" # Comments
-  version: "1.1.0" # The application version
+  version: "1.2.0" # The application version
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension
   #                               # If not set and Assets.car exists, defaults to "appicon"
-
-# iOS build configuration (uncomment to customise iOS project generation)
-# Note: Keys under `ios` OVERRIDE values under `info` when set.
-# ios:
-#   # The iOS bundle identifier used in the generated Xcode project (CFBundleIdentifier)
-#   bundleID: "com.mycompany.myproduct"
-#   # The display name shown under the app icon (CFBundleDisplayName/CFBundleName)
-#   displayName: "My Product"
-#   # The app version to embed in Info.plist (CFBundleShortVersionString/CFBundleVersion)
-#   version: "0.0.1"
-#   # The company/organisation name for templates and project settings
-#   company: "My Company"
-#   # Additional comments to embed in Info.plist metadata
-#   comments: "Some Product Comments"
 
 # Dev mode configuration
 dev_mode:
@@ -60,20 +51,7 @@ dev_mode:
       type: primary
 
 # File Associations
-# More information at: https://v3.wails.io/noit/done/yet
-fileAssociations:
-#  - ext: wails
-#    name: Wails
-#    description: Wails Application File
-#    iconName: wailsFileIcon
-#    role: Editor
-#  - ext: jpg
-#    name: JPEG
-#    description: Image File
-#    iconName: jpegFileIcon
-#    role: Editor
-#    mimeType: image/jpeg  # (optional)
-
-# Other data
-other:
-  - name: My Other Data
+# 本项目不在这里声明：.db / .sqlite / .sqlite3 / .db3 的关联在
+# build/windows/nsis/project.nsi 里手工实现（ProgID RedSQLite.Database + OpenWithProgIds，
+# 只出现在"打开方式"里，不抢占默认打开程序）。安装包不经过 Wails 的文件关联模板。
+fileAssociations: []

@@ -93,15 +93,23 @@ func Parse(path string, sheet string, hasHeader bool) (tabular.Preview, error) {
 		}
 		preview.Rows = append(preview.Rows, rec)
 	}
-	if _, err := next(); err == nil {
-		preview.Truncated = true
+	// 预览之后继续读到推断上限：只用于类型推断，不放进预览。读到了预览之外的行即说明工作表还有更多行。
+	sample := append([][]string(nil), preview.Rows...)
+	for len(sample) < tabular.InferRows {
+		rec, err := next()
+		if err != nil {
+			break
+		}
+		sample = append(sample, rec)
 	}
+	preview.Truncated = len(sample) > len(preview.Rows)
+	preview.Inferred = tabular.InferColumns(preview.Columns, sample)
 	return preview, nil
 }
 
 // Import 在单个事务中把工作表数据插入目标表（引擎在 tabular 包）。
 // 行不足处补空单元格；sheet 为空时使用第一个工作表。
-func Import(ctx context.Context, db *sql.DB, req tabular.ImportRequest) (tabular.Result, error) {
+func Import(ctx context.Context, db *sql.DB, req tabular.ImportRequest, progress func(inserted int64)) (tabular.Result, error) {
 	f, sheet, err := openSheet(req.Path, req.Sheet)
 	if err != nil {
 		return tabular.Result{}, err
@@ -122,7 +130,7 @@ func Import(ctx context.Context, db *sql.DB, req tabular.ImportRequest) (tabular
 			return tabular.Result{}, fmt.Errorf("跳过表头失败: %w", err)
 		}
 	}
-	return tabular.Import(ctx, db, req, next)
+	return tabular.Import(ctx, db, req, next, progress)
 }
 
 // openSheet 打开工作簿并解析目标工作表名（空则取第一个）。

@@ -87,6 +87,17 @@ type TableRedesign struct {
 	NewTable       string           `json:"newTable"` // 新表名；空 = 保持
 	Columns        []RedesignColumn `json:"columns"`
 	AddForeignKeys []ForeignKeySpec `json:"addForeignKeys,omitempty"`
+	// 要删除的现有外键，值为 PRAGMA foreign_key_list 的 id（复合外键的各列共用一个 id）；
+	// 没列出的现有外键原样保留（体验优化 8）
+	DropForeignKeyIDs []int `json:"dropForeignKeyIds,omitempty"`
+}
+
+// RedesignObject 重建时会先删后建的对象（体验优化 8）：让用户在预览里看清楚
+// 哪些索引/触发器会被重建、定义有没有变，而不是混在一长串重建语句里。
+type RedesignObject struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+	Note string `json:"note,omitempty"` // 定义有变化时的说明（如"唯一约束重建为唯一索引"）
 }
 
 // RedesignPreview 表重建预览：依序执行的语句、提示与阻断原因。
@@ -94,6 +105,11 @@ type RedesignPreview struct {
 	SQL      []string `json:"sql"`
 	Warnings []string `json:"warnings,omitempty"`
 	Blocked  string   `json:"blocked,omitempty"`
+	// 重建的索引（含由唯一约束生成的）与触发器（本表的 + 其他表上引用本表的）
+	Indexes  []RedesignObject `json:"indexes,omitempty"`
+	Triggers []RedesignObject `json:"triggers,omitempty"`
+	// 本次删除的现有外键（描述文本）
+	RemovedForeignKeys []string `json:"removedForeignKeys,omitempty"`
 }
 
 // CreateIndexSpec 新建索引规格（V2.3）。Name 为空时由服务端自动命名。

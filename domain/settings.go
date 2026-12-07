@@ -10,6 +10,9 @@ type Settings struct {
 	// 导出 CSV 时不给 = + - @ 开头的文本加单引号（默认 false = 转义，防 CSV 注入）。
 	// 用反向布尔是因为旧版 settings.json 没有这个键，零值必须落在安全的一侧。
 	ExportRawCSV bool `json:"exportRawCSV"`
+	// 启动时不恢复上次的工作现场（体验优化 10：默认恢复上次打开的库和 SQL 页签草稿）。
+	// 同样是反向布尔：旧版 settings.json 没有这个键，零值落在"恢复"这一侧。
+	DisableSessionRestore bool `json:"disableSessionRestore"`
 }
 
 // 主题合法值。

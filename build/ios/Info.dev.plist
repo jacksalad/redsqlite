@@ -5,11 +5,11 @@
     <key>CFBundleExecutable</key>
     <string>redsqlite.exe</string>
     <key>CFBundleIdentifier</key>
-    <string>com.example.redsqlite.dev</string>
+    <string>com.redjack.redsqlite.dev</string>
     <key>CFBundleName</key>
-    <string>My Product (Dev)</string>
+    <string>RedSQLite (Dev)</string>
     <key>CFBundleDisplayName</key>
-    <string>My Product (Dev)</string>
+    <string>RedSQLite (Dev)</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -51,11 +51,11 @@
     <true/>
     
     <key>NSHumanReadableCopyright</key>
-    <string>© 2026, My Company</string>
+    <string>© 2026 RedJACK</string>
     
     
     <key>CFBundleGetInfoString</key>
-    <string>This is a comment</string>
+    <string>A lightweight SQLite desktop client</string>
     
 </dict>
 </plist>

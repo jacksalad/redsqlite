@@ -16,10 +16,18 @@ import (
 
 // Preview 表格预览信息（前若干行）。
 type Preview struct {
-	Columns   []string   `json:"columns"`   // 列名（hasHeader=false 时为 c1..cN）
-	Rows      [][]string `json:"rows"`      // 预览数据行（不含表头），最多 50 行
-	Truncated bool       `json:"truncated"` // 文件还有更多行
-	Delim     string     `json:"delim"`     // CSV 识别出的分隔符；XLSX 为空
+	Columns   []string    `json:"columns"`   // 列名（hasHeader=false 时为 c1..cN）
+	Rows      [][]string  `json:"rows"`      // 预览数据行（不含表头），最多 50 行
+	Truncated bool        `json:"truncated"` // 文件还有更多行
+	Delim     string      `json:"delim"`     // CSV 实际使用的分隔符（自动识别或用户指定）；XLSX 为空
+	Encoding  string      `json:"encoding"`  // CSV 实际使用的编码（自动识别或用户指定）；XLSX 为空
+	Inferred  []ColumnDef `json:"inferred"`  // 按表头与内容推断的列定义，供"导入到新表"预填；与 Columns 一一对应
+}
+
+// ColumnDef "导入到新表"的一列定义：列名 + 类型（TEXT / INTEGER / REAL / NUMERIC / BLOB 等 SQLite 类型名）。
+type ColumnDef struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
 }
 
 // ImportRequest 导入请求。Mapping 与来源列顺序对应，
@@ -31,6 +39,23 @@ type ImportRequest struct {
 	HasHeader   bool     `json:"hasHeader"`
 	Mapping     []string `json:"mapping"`
 	EmptyAsNull bool     `json:"emptyAsNull"` // 空单元格按 NULL 写入；否则写入空字符串
+	// CSV 文件选项（XLSX 忽略）。Encoding 为空表示自动识别（UTF-8 / UTF-16 / GBK），
+	// 其余取值 utf-8 / gbk / utf-16；Delim 为空表示自动识别，否则是单个字符（"\t" 为制表符）。
+	Encoding string `json:"encoding,omitempty"`
+	Delim    string `json:"delim,omitempty"`
+	// NewTable 非空时先建这张新表再导入：建表与导入在同一个事务里，任一步失败都不留痕迹。
+	// 此时 Mapping 由服务端按列定义生成（来源列按下标一一对应），前端不必传。
+	NewTable *NewTableSpec `json:"newTable,omitempty"`
+
+	// CreateSQL "导入到新表"的建表语句，由服务端经 schemadsl 生成后放在这里；
+	// 不参与 JSON，客户端无法注入 SQL。
+	CreateSQL string `json:"-"`
+}
+
+// NewTableSpec "导入到新表"的表定义。
+type NewTableSpec struct {
+	Name    string      `json:"name"`
+	Columns []ColumnDef `json:"columns"` // 与来源列顺序对应
 }
 
 // Result 导入结果。
@@ -42,10 +67,16 @@ type Result struct {
 // PreviewRows 预览行数上限。
 const PreviewRows = 50
 
+// progressEvery 导入进度回调的间隔行数。
+const progressEvery = 200
+
 // Import 在单个事务中把 next 提供的数据行插入目标表。
 // 值全部按 TEXT 绑定：INTEGER/REAL 亲和列会由 SQLite 自动转换数字字面量。
-// next 返回 io.EOF 表示数据结束。
-func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]string, error)) (Result, error) {
+// next 返回 io.EOF 表示数据结束。progress 每 progressEvery 行回调一次已插入行数（可为 nil）；
+// req.CreateSQL 非空时（"导入到新表"）在插入前于同一事务内执行。
+// ctx 取消时任一条语句失败，事务整体回滚。
+func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]string, error),
+	progress func(inserted int64)) (Result, error) {
 	start := time.Now()
 	if next == nil {
 		return Result{}, fmt.Errorf("数据源为空")
@@ -86,6 +117,13 @@ func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]s
 	}
 	defer tx.Rollback()
 
+	// "导入到新表"：建表语句由服务端经 schemadsl 生成，与导入同事务
+	if req.CreateSQL != "" {
+		if _, err := tx.ExecContext(ctx, req.CreateSQL); err != nil {
+			return Result{}, fmt.Errorf("创建新表失败: %w", err)
+		}
+	}
+
 	stmt, err := tx.PrepareContext(ctx, insertSQL)
 	if err != nil {
 		return Result{}, fmt.Errorf("准备插入语句失败（目标列不存在？）: %w", err)
@@ -119,6 +157,9 @@ func Import(ctx context.Context, db *sql.DB, req ImportRequest, next func() ([]s
 		}
 		count++
 		line++
+		if progress != nil && count%progressEvery == 0 {
+			progress(count)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

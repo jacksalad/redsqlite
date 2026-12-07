@@ -18,6 +18,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     maxQueryRows: 10000,
     theme: "system",
     exportRawCSV: false,
+    disableSessionRestore: false,
   },
   loaded: false,
   load: async () => {

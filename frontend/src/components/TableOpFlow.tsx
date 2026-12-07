@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Modal } from "./Modal";
 import * as api from "../api";
-import { toastError, toastSuccess } from "../stores/toastStore";
+import { toastError, toastSuccess, toastWarn } from "../stores/toastStore";
 import type { ColumnSpec, TableOp, TableOpPreview } from "../types";
 
 /** connId 目标连接；onApplied 在操作成功后回调（刷新结构/SchemaTree、联动 Tab 改名等）。 */
@@ -187,7 +187,7 @@ function RenameFormModal({
   const submit = () => {
     const name = value.trim();
     if (!name) {
-      toastError("名称不能为空");
+      toastWarn("名称不能为空");
       return;
     }
     if (name === initial) {
@@ -243,12 +243,12 @@ function AddColumnModal({
   const submit = async () => {
     const colName = name.trim();
     if (!colName) {
-      toastError("字段名不能为空");
+      toastWarn("字段名不能为空");
       return;
     }
     if (notNull && !defaultValue.trim()) {
       // 提前给出友好提示，后端会再次校验
-      toastError("NOT NULL 字段必须填写非 NULL 默认值");
+      toastWarn("NOT NULL 字段必须填写非 NULL 默认值");
       return;
     }
     onSubmit({

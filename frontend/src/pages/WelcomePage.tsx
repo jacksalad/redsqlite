@@ -1,6 +1,7 @@
 import { useEffect } from "react";
-import { Database, FolderOpen, Lock, Trash2, X, Clock } from "lucide-react";
+import { Database, FilePlus, FolderOpen, Lock, Trash2, X, Clock } from "lucide-react";
 import { useConnectionsStore } from "../stores/connectionsStore";
+import { useCreateDatabase } from "../utils/useCreateDatabase";
 
 /** 欢迎页：打开数据库 + 最近打开列表（文档 6.1）。 */
 export function WelcomePage() {
@@ -10,6 +11,7 @@ export function WelcomePage() {
   const removeRecent = useConnectionsStore((s) => s.removeRecent);
   const clearRecent = useConnectionsStore((s) => s.clearRecent);
   const opening = useConnectionsStore((s) => s.opening);
+  const newDb = useCreateDatabase();
 
   useEffect(() => {
     void loadRecent();
@@ -23,15 +25,27 @@ export function WelcomePage() {
         </div>
         <h1>RedSQLite</h1>
         <p className="welcome-sub">轻量级 SQLite 桌面客户端</p>
-        <button className="btn primary big" disabled={opening} onClick={() => void open()}>
-          <FolderOpen size={16} />
-          {opening ? "打开中…" : "打开数据库文件"}
-        </button>
+        <div className="welcome-actions">
+          <button className="btn primary big" disabled={opening} onClick={() => void open()}>
+            <FolderOpen size={16} />
+            {opening ? "打开中…" : "打开数据库文件"}
+          </button>
+          <button
+            className="btn big"
+            disabled={opening || newDb.busy}
+            onClick={() => void newDb.start()}
+            title="新建一个空的 SQLite 数据库文件并打开"
+          >
+            <FilePlus size={16} />
+            新建数据库
+          </button>
+        </div>
         <button className="btn big" disabled={opening} onClick={() => void open(undefined, true)}>
           <Lock size={15} />
           以只读方式打开
         </button>
-        <p className="muted small">支持 .db / .sqlite / .sqlite3 文件</p>
+        <p className="muted small">支持 .db / .sqlite / .sqlite3 / .db3，也可以直接把文件拖进窗口</p>
+        {newDb.dialog}
       </div>
 
       {recent.length > 0 && (

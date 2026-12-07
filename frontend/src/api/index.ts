@@ -10,11 +10,14 @@ import * as RecentService from "../../bindings/github.com/redjack/redsqlite/serv
 import * as SettingsService from "../../bindings/github.com/redjack/redsqlite/services/settingsservice.js";
 import * as FileService from "../../bindings/github.com/redjack/redsqlite/services/fileservice.js";
 import * as TransferService from "../../bindings/github.com/redjack/redsqlite/services/transferservice.js";
+import * as TaskService from "../../bindings/github.com/redjack/redsqlite/services/taskservice.js";
+import * as SessionService from "../../bindings/github.com/redjack/redsqlite/services/sessionservice.js";
 import type {
   BackupResult,
   BatchResult,
   BinaryContent,
   ColumnInfo,
+  ColumnMatch,
   CreateIndexPreview,
   CreateIndexSpec,
   CreateTableSpec,
@@ -29,8 +32,10 @@ import type {
   RedesignPreview,
   Result as ExportResult,
   SchemaInfo,
+  Session,
   Settings,
   SheetInfo,
+  SqlSpan,
   StatementPreview,
   TableData,
   TableDataRequest,
@@ -38,6 +43,7 @@ import type {
   TableOpPreview,
   TableRedesign,
   TableStructure,
+  TaskInfo,
   TransferPreview,
   TransferRequest,
   TransferResult,
@@ -59,6 +65,19 @@ export const pickBackupPath = (defaultName: string): Promise<string> =>
 /** VACUUM INTO 在线备份（生成紧凑独立副本，只读连接也可用）。 */
 export const backupDatabase = (connId: string, path: string): Promise<BackupResult> =>
   DatabaseService.BackupDatabase(connId, path);
+/** 选择新建数据库的保存位置，取消返回空字符串。 */
+export const pickNewDatabasePath = (): Promise<string> => DatabaseService.PickNewDatabasePath();
+/**
+ * 新建空数据库文件，返回实际路径（没写扩展名时补 .db）。目标已存在且 overwrite=false 时报错
+ * （界面据此让用户确认是否覆盖）；正在本应用里打开的文件不能覆盖。
+ */
+export const createDatabaseFile = (path: string, overwrite: boolean): Promise<string> =>
+  DatabaseService.CreateDatabaseFile(path, overwrite);
+/** 取走待打开的数据库文件（启动参数 / 第二个实例 / 拖放），取后清空。 */
+export async function takeOpenFiles(): Promise<string[]> {
+  const list = await DatabaseService.TakeOpenFiles();
+  return list ?? [];
+}
 
 // ---------- Schema ----------
 export const getSchema = (connId: string): Promise<SchemaInfo> => SchemaService.GetSchema(connId);
@@ -93,6 +112,11 @@ export async function getTableForeignKeys(
 ): Promise<ForeignKeyInfo[]> {
   const list = await SchemaService.GetTableForeignKeys(connId, table);
   return list ?? [];
+}
+/** 按列名搜索：命中的 表/视图 → 列（对象树搜索框）。 */
+export async function searchColumns(connId: string, query: string): Promise<ColumnMatch[]> {
+  const hits = await SchemaService.SearchColumns(connId, query);
+  return hits ?? [];
 }
 /** 表/视图名 → 列名，SQL 编辑器自动补全数据源。 */
 export async function getCompletionSchema(connId: string): Promise<Record<string, string[]>> {
@@ -174,6 +198,13 @@ export const getCellBlob = (
   key: Record<string, unknown>,
   column: string,
 ): Promise<BinaryContent> => DataService.GetCellBlob(connId, table, key, column);
+/** 读取文本单元格的全文，按 UTF-8 字节 Base64 返回（体验优化 7：列表里的长文本只有预览）。 */
+export const getCellText = (
+  connId: string,
+  table: string,
+  key: Record<string, unknown>,
+  column: string,
+): Promise<BinaryContent> => DataService.GetCellText(connId, table, key, column);
 
 // ---------- File（BLOB 查看器，V2.5） ----------
 export const pickBlobOpenPath = (): Promise<string> => FileService.PickBlobOpenPath();
@@ -196,6 +227,11 @@ export async function previewSql(sql: string): Promise<StatementPreview[]> {
 /** 多语句事务执行：任一失败整体回滚，返回逐条结果。 */
 export const executeSqlBatch = (connId: string, sql: string): Promise<BatchResult> =>
   QueryService.ExecuteBatch(connId, sql);
+/** 各语句在 SQL 原文中的位置（UTF-16 下标）：执行光标所在语句、把报错位置映射回编辑器。 */
+export async function statementSpans(sql: string): Promise<SqlSpan[]> {
+  const list = await QueryService.StatementSpans(sql);
+  return list ?? [];
+}
 
 // ---------- Export ----------
 // ExportResult.truncated：XLSX 中超出单元格上限（32767 字符）被截断的单元格数，页面据此提示。
@@ -222,10 +258,21 @@ export async function listSheets(path: string): Promise<SheetInfo[]> {
   const sheets = await ImportService.ListSheets(path);
   return sheets ?? [];
 }
-/** 预览表格前 50 行：.xlsx/.xlsm 走 Excel（sheet 为空用第一个），其余走 CSV。 */
-export const previewImport = (path: string, sheet: string, hasHeader: boolean): Promise<ImportPreview> =>
-  ImportService.PreviewImport(path, sheet, hasHeader);
-/** 按列映射导入（单个事务，失败整体回滚）。 */
+/**
+ * 预览表格前 50 行：.xlsx/.xlsm 走 Excel（sheet 为空用第一个），其余走 CSV。
+ * encoding / delim 只对 CSV 生效，空串 = 自动识别；预览结果报告实际采用的值。
+ */
+export const previewImport = (
+  path: string,
+  sheet: string,
+  hasHeader: boolean,
+  encoding = "",
+  delim = "",
+): Promise<ImportPreview> => ImportService.PreviewImport(path, sheet, hasHeader, encoding, delim);
+/**
+ * 导入（单个事务，失败整体回滚）。req.newTable 非空时是"导入到新表"：
+ * 建表与导入在同一事务里，列映射由后端按列定义生成。
+ */
 export const importTable = (connId: string, req: ImportRequest): Promise<ImportResult> =>
   ImportService.Import(connId, req);
 
@@ -241,8 +288,21 @@ export const clearRecent = (): Promise<void> => RecentService.Clear();
 export const getSettings = (): Promise<Settings> => SettingsService.Get();
 export const updateSettings = (next: Settings): Promise<Settings> => SettingsService.Update(next);
 
+// ---------- Session（工作现场：打开的库 + SQL 页签草稿，体验优化 10） ----------
+export const loadSession = (): Promise<Session> => SessionService.Load();
+export const saveSession = (session: Session): Promise<void> => SessionService.Save(session);
+
 // ---------- Transfer（跨连接传输，V3.0） ----------
 export const previewTransfer = (req: TransferRequest): Promise<TransferPreview> =>
   TransferService.PreviewTransfer(req);
 export const applyTransfer = (req: TransferRequest): Promise<TransferResult> =>
   TransferService.ApplyTransfer(req);
+
+// ---------- Task（长任务清单，体验优化 2） ----------
+/** 当前的长任务（导出/导入/表重建/传输/行数统计/查询）。进度变化由 task:update 事件推送。 */
+export async function listTasks(): Promise<TaskInfo[]> {
+  const list = await TaskService.ListTasks();
+  return list ?? [];
+}
+/** 请求中止任务；任务在收尾期间仍留在清单里，直到它自己结束。 */
+export const cancelTask = (id: string): Promise<void> => TaskService.CancelTask(id);

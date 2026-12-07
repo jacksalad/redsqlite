@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useConnectionsStore } from "./connectionsStore";
 import { useTabsStore } from "./tabsStore";
+import { useUiStore } from "./uiStore";
 
 const apiState = vi.hoisted(() => ({
   openDatabase: vi.fn(),
@@ -80,5 +81,52 @@ describe("connectionsStore 与 Tab 焦点", () => {
     await useConnectionsStore.getState().close("c2.db");
     expect(useConnectionsStore.getState().activeId).toBe("c1.db");
     expect(useTabsStore.getState().activeId).toBe(idOf("c1.db", "a"));
+  });
+});
+
+// SQL 页手动开启的事务（BEGIN 之后还没提交/回滚）要看得见，关闭连接前要确认。
+describe("connectionsStore 的事务标记", () => {
+  beforeEach(() => {
+    useConnectionsStore.setState({ conns: [], activeId: null, recent: [], opening: false });
+    useUiStore.setState({ pendingClose: null });
+    vi.clearAllMocks();
+    apiState.openDatabase.mockImplementation(async (path: string) => ({
+      connId: path,
+      fileName: path,
+      reused: false,
+      readOnly: false,
+    }));
+    apiState.getSchema.mockResolvedValue({ tables: [], views: [], indexes: [], triggers: [] });
+    apiState.listRecent.mockResolvedValue([]);
+    apiState.closeDatabase.mockResolvedValue(undefined);
+  });
+
+  it("setInTransaction 只改指定连接", async () => {
+    await useConnectionsStore.getState().open("a.db");
+    await useConnectionsStore.getState().open("b.db");
+    useConnectionsStore.getState().setInTransaction("a.db", true);
+    expect(useConnectionsStore.getState().conns.map((c) => c.inTransaction)).toEqual([true, false]);
+    const before = useConnectionsStore.getState().conns;
+    useConnectionsStore.getState().setInTransaction("a.db", true); // 状态没变：不产生新数组
+    useConnectionsStore.getState().setInTransaction("zzz", true); // 不认识的连接
+    expect(useConnectionsStore.getState().conns).toBe(before);
+    useConnectionsStore.getState().setInTransaction("a.db", false);
+    expect(useConnectionsStore.getState().conns.map((c) => c.inTransaction)).toEqual([false, false]);
+  });
+
+  it("requestClose：有未提交的事务时先确认，不直接关闭", async () => {
+    await useConnectionsStore.getState().open("a.db");
+    useConnectionsStore.getState().setInTransaction("a.db", true);
+    useConnectionsStore.getState().requestClose("a.db");
+    expect(useUiStore.getState().pendingClose).toBe("a.db");
+    expect(apiState.closeDatabase).not.toHaveBeenCalled();
+    expect(useConnectionsStore.getState().conns).toHaveLength(1);
+  });
+
+  it("requestClose：没有事务时直接关闭", async () => {
+    await useConnectionsStore.getState().open("a.db");
+    useConnectionsStore.getState().requestClose("a.db");
+    expect(useUiStore.getState().pendingClose).toBeNull();
+    await vi.waitFor(() => expect(useConnectionsStore.getState().conns).toHaveLength(0));
   });
 });

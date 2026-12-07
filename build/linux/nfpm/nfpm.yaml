@@ -1,3 +1,5 @@
+# 本文件是 Wails 模板生成的，本项目只发布 Windows（NSIS 安装包），不构建 Linux 包；
+# 这里只把模板占位的身份信息换成了真实值，版本号不会随 APP_VERSION 自动同步。
 # Feel free to remove those if you don't want/need to use them.
 # Make sure to check the documentation at https://nfpm.goreleaser.com
 #
@@ -6,13 +8,13 @@
 name: "redsqlite.exe"
 arch: ${GOARCH}
 platform: "linux"
-version: "0.1.0"
+version: "1.2.0"
 section: "default"
 priority: "extra"
-maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
+maintainer: RedJACK
 description: "A lightweight SQLite desktop client"
-vendor: "My Company"
-homepage: "https://wails.io"
+vendor: "RedJACK"
+homepage: "https://github.com/jacksalad/redsqlite"
 license: "MIT"
 release: "1"
 

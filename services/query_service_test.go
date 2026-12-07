@@ -37,7 +37,7 @@ func newQueryFixture(t *testing.T) (*QueryService, string, *sql.DB) {
 	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE log (msg TEXT);`); err != nil {
 		t.Fatalf("初始化测试库失败: %v", err)
 	}
-	return NewQueryService(store, apps), info.ConnID, db
+	return NewQueryService(store, apps, testTasks()), info.ConnID, db
 }
 
 // triggerSQL 带多条体语句的触发器（体内分号不属于语句边界）。
@@ -175,7 +175,7 @@ func TestExecuteReturningShowsRows(t *testing.T) {
 // 就会再写一遍数据。必须在导出入口显式拒绝。
 func TestExportRejectsWriteReturning(t *testing.T) {
 	qsvc, conn, db := newQueryFixture(t)
-	exporter := NewExportService(qsvc.store, qsvc.apps)
+	exporter := NewExportService(qsvc.store, qsvc.apps, testTasks())
 	out := filepath.Join(t.TempDir(), "returning.csv")
 
 	_, err := exporter.ExportQueryResult(conn, "INSERT INTO t (id) VALUES (9) RETURNING id", "csv", out)

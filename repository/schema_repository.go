@@ -63,6 +63,14 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 	if err := rows.Err(); err != nil {
 		return domain.SchemaInfo{}, fmt.Errorf("读取表列表失败: %w", err)
 	}
+	// 区分虚拟表与它的影子表（FTS / R-Tree 等的内部表）：对象树把影子表折叠成只读
+	kinds, err := r.tableKinds(db)
+	if err != nil {
+		return domain.SchemaInfo{}, err
+	}
+	for i := range tables {
+		tables[i].Kind = kinds[tables[i].Name]
+	}
 
 	views := []domain.ViewInfo{}
 	rows, err = db.QueryContext(r.ctx(), `
@@ -131,6 +139,86 @@ func (r *SchemaRepository) GetSchema() (domain.SchemaInfo, error) {
 
 	return domain.SchemaInfo{Tables: tables, Views: views, Indexes: indexes, Triggers: triggers}, nil
 }
+
+// tableKinds 全库的表类别（名字 → PRAGMA table_list 的 type），只收虚拟表与影子表。
+func (r *SchemaRepository) tableKinds(db *sql.DB) (map[string]string, error) {
+	rows, err := db.QueryContext(r.ctx(), `PRAGMA table_list`)
+	if err != nil {
+		return nil, fmt.Errorf("查询表类别失败: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		// 列序：schema, name, type, ncol, wr, strict（必须全收）
+		var schemaName, name, kind string
+		var ncol, withoutRowid, strict int
+		if err := rows.Scan(&schemaName, &name, &kind, &ncol, &withoutRowid, &strict); err != nil {
+			return nil, fmt.Errorf("读取表类别失败: %w", err)
+		}
+		if kind == "virtual" || kind == "shadow" {
+			out[name] = kind
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取表类别失败: %w", err)
+	}
+	return out, nil
+}
+
+// SearchColumns 按列名搜索（子串匹配，忽略大小写），返回命中的 表/视图 → 列：
+// 表在前、视图在后，各自按名字排序，列按定义顺序。空查询返回空。
+// 结果条数有上限：对象树里只用来跳转，不需要把上千个命中都传给前端。
+func (r *SchemaRepository) SearchColumns(query string) ([]domain.ColumnMatch, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return []domain.ColumnMatch{}, nil
+	}
+	db, err := r.store.DB(r.connID)
+	if err != nil {
+		return nil, err
+	}
+	// 单连接：先把对象名收完并关闭结果集，再逐个查列（未关闭的 rows 里再发查询会死锁）
+	rows, err := db.QueryContext(r.ctx(), `
+		SELECT name FROM sqlite_master
+		WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+		ORDER BY type, name`)
+	if err != nil {
+		return nil, fmt.Errorf("查询对象列表失败: %w", err)
+	}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("读取对象列表失败: %w", err)
+		}
+		names = append(names, name)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取对象列表失败: %w", err)
+	}
+
+	out := []domain.ColumnMatch{}
+	for _, name := range names {
+		cols, err := r.GetTableColumns(name)
+		if err != nil {
+			continue // 对象在两次查询之间被删了，或确实没有字段
+		}
+		for _, c := range cols {
+			if strings.Contains(strings.ToLower(c.Name), q) {
+				out = append(out, domain.ColumnMatch{Table: name, Column: c.Name})
+			}
+		}
+		if len(out) >= maxColumnMatches {
+			break
+		}
+	}
+	return out, nil
+}
+
+// maxColumnMatches 按列名搜索的结果上限。
+const maxColumnMatches = 500
 
 // GetTableColumns 返回表字段信息（含视图）。
 func (r *SchemaRepository) GetTableColumns(table string) ([]domain.ColumnInfo, error) {

@@ -390,6 +390,66 @@ type TransferOutcome struct {
 	FKViolations int64
 }
 
+// TransferTargetDDL 将在目标库执行的语句（表名已改写为目标表名）。
+type TransferTargetDDL struct {
+	CreateTable string
+	Indexes     []string // 仅 req.IncludeIndexes 时的索引语句
+	Triggers    []string // 仅 req.IncludeTriggers 时的触发器语句
+}
+
+// TargetDDL 生成将在目标库执行的语句：建表语句换表名（自引用外键的 REFERENCES 一并换），
+// 勾选了要连带的索引/触发器把 ON 子句换指向新表名。预览与执行共用，预览展示的就是将要执行的。
+func (r *TransferRepository) TargetDDL(req domain.TransferRequest, preview domain.TransferPreview) (TransferTargetDDL, error) {
+	out := TransferTargetDDL{}
+	createSQL, err := rewriteCreateTableName(preview.SourceDDL, req.TargetTable)
+	if err != nil {
+		return out, err
+	}
+	quotedTarget, err := identifier.ValidateAndQuote(req.TargetTable)
+	if err != nil {
+		return out, fmt.Errorf("目标表名非法: %w", err)
+	}
+	// 新旧表名不同时，索引/触发器的 ON 子句要改指向新表名
+	rewriteOn := func(ddl, what string) (string, error) {
+		if req.SourceTable == req.TargetTable {
+			return ddl, nil
+		}
+		rewritten, ok := rewriteOnTarget(ddl, req.SourceTable, quotedTarget)
+		if !ok {
+			return "", fmt.Errorf("%s DDL 无法改写成新的表名，不支持改名传输: %s", what, ddl)
+		}
+		return rewritten, nil
+	}
+	// 自引用外键同理：父表就是这张表，表名变了 REFERENCES 要跟着变
+	if req.SourceTable != req.TargetTable {
+		rewritten, ok := rewriteSelfReferences(createSQL, req.SourceTable, quotedTarget)
+		if !ok {
+			return out, fmt.Errorf("建表语句中的自引用外键无法改写成新的表名，不支持改名传输: %s", createSQL)
+		}
+		createSQL = rewritten
+	}
+	out.CreateTable = createSQL
+	if req.IncludeIndexes {
+		for _, ddl := range preview.IndexDDLs {
+			rewritten, err := rewriteOn(ddl, "索引")
+			if err != nil {
+				return TransferTargetDDL{}, err
+			}
+			out.Indexes = append(out.Indexes, rewritten)
+		}
+	}
+	if req.IncludeTriggers {
+		for _, ddl := range preview.TriggerDDLs {
+			rewritten, err := rewriteOn(ddl, "触发器")
+			if err != nil {
+				return TransferTargetDDL{}, err
+			}
+			out.Triggers = append(out.Triggers, rewritten)
+		}
+	}
+	return out, nil
+}
+
 // Apply 执行传输：目标单事务（建表 → 拷数据 → 建索引 → 建触发器），
 // 任一步失败整体回滚目标侧；源侧只读不受影响。
 // 目标连接的 foreign_keys 由服务层在事务外切换（事务内是 no-op）。
@@ -407,35 +467,11 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 	if err != nil {
 		return TransferOutcome{}, err
 	}
-
-	createSQL, err := rewriteCreateTableName(preview.SourceDDL, req.TargetTable)
+	target, err := r.TargetDDL(req, preview)
 	if err != nil {
 		return TransferOutcome{}, err
 	}
-
-	quotedTarget, err := identifier.ValidateAndQuote(req.TargetTable)
-	if err != nil {
-		return TransferOutcome{}, fmt.Errorf("目标表名非法: %w", err)
-	}
-	// 新旧表名不同时，索引/触发器的 ON 子句要改指向新表名
-	rewriteOn := func(ddl, what string) (string, error) {
-		if req.SourceTable == req.TargetTable {
-			return ddl, nil
-		}
-		rewritten, ok := rewriteOnTarget(ddl, req.SourceTable, quotedTarget)
-		if !ok {
-			return "", fmt.Errorf("%s DDL 无法改写目标表名（已回滚）: %s", what, ddl)
-		}
-		return rewritten, nil
-	}
-	// 自引用外键同理：父表就是这张表，表名变了 REFERENCES 要跟着变
-	if req.SourceTable != req.TargetTable {
-		rewritten, ok := rewriteSelfReferences(createSQL, req.SourceTable, quotedTarget)
-		if !ok {
-			return TransferOutcome{}, fmt.Errorf("建表语句中的自引用外键无法改写目标表名（已回滚）: %s", createSQL)
-		}
-		createSQL = rewritten
-	}
+	createSQL := target.CreateTable
 
 	tx, err := tgtDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -461,26 +497,14 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 		progress("finalize", out.Copied)
 	}
 	// 索引/触发器按原文重建（ON 子句改写为目标表名；名称冲突时整体回滚）
-	if req.IncludeIndexes {
-		for _, ddl := range preview.IndexDDLs {
-			rewritten, err := rewriteOn(ddl, "索引")
-			if err != nil {
-				return TransferOutcome{}, err
-			}
-			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
-				return TransferOutcome{}, fmt.Errorf("创建索引失败（已回滚）: %w", err)
-			}
+	for _, ddl := range target.Indexes {
+		if _, err := tx.ExecContext(ctx, ddl); err != nil {
+			return TransferOutcome{}, fmt.Errorf("创建索引失败（已回滚）: %w", err)
 		}
 	}
-	if req.IncludeTriggers {
-		for _, ddl := range preview.TriggerDDLs {
-			rewritten, err := rewriteOn(ddl, "触发器")
-			if err != nil {
-				return TransferOutcome{}, err
-			}
-			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
-				return TransferOutcome{}, fmt.Errorf("创建触发器失败（已回滚）: %w", err)
-			}
+	for _, ddl := range target.Triggers {
+		if _, err := tx.ExecContext(ctx, ddl); err != nil {
+			return TransferOutcome{}, fmt.Errorf("创建触发器失败（已回滚）: %w", err)
 		}
 	}
 

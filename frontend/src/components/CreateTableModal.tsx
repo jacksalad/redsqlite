@@ -4,7 +4,7 @@ import { Modal } from "./Modal";
 import { SqlPreviewModal } from "./TableOpFlow";
 import * as api from "../api";
 import { useConnectionsStore } from "../stores/connectionsStore";
-import { toastError, toastSuccess } from "../stores/toastStore";
+import { toastError, toastSuccess, toastWarn } from "../stores/toastStore";
 import type { ColumnSpec, ForeignKeySpec, TableOpPreview } from "../types";
 
 function emptyColumn(): ColumnSpec {
@@ -111,7 +111,7 @@ export function CreateTableModal({
   const generate = async () => {
     const problem = validate();
     if (problem) {
-      toastError(problem);
+      toastWarn(problem);
       return;
     }
     setBusy(true);

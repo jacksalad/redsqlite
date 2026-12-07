@@ -3,9 +3,11 @@ package services
 
 import (
 	"log/slog"
+	"sync"
 
 	"github.com/redjack/redsqlite/domain"
 	"github.com/redjack/redsqlite/internal/appdata"
+	"github.com/redjack/redsqlite/internal/taskreg"
 	"github.com/redjack/redsqlite/repository"
 )
 
@@ -14,14 +16,20 @@ type DatabaseService struct {
 	store    *repository.Store
 	settings *appdata.Store
 	recent   *appdata.Store
+	tasks    *taskreg.Registry
+
+	// 待前端取走的数据库文件（体验优化 6：启动参数 / 第二个实例 / 拖放），见 open_methods.go
+	openMu    sync.Mutex
+	openQueue []string
 }
 
-// NewDatabaseService 创建数据库服务。
-func NewDatabaseService(store *repository.Store, settings *appdata.Store) *DatabaseService {
+// NewDatabaseService 创建数据库服务。tasks 用于在关闭连接前取消它的长任务。
+func NewDatabaseService(store *repository.Store, settings *appdata.Store, tasks *taskreg.Registry) *DatabaseService {
 	return &DatabaseService{
 		store:    store,
 		settings: settings,
 		recent:   settings,
+		tasks:    tasks,
 	}
 }
 
@@ -64,8 +72,9 @@ func (s *DatabaseService) Open(path string, forceReadOnly bool) (domain.Database
 	return info, nil
 }
 
-// Close 关闭指定连接。
+// Close 关闭指定连接。先取消这个连接上的长任务（导出/导入/重建/统计/查询），再关连接。
 func (s *DatabaseService) Close(connID string) error {
+	s.tasks.CancelConn(connID)
 	err := s.store.CloseConn(connID)
 	if err != nil {
 		slog.Error("关闭数据库连接失败", "connID", connID, "err", err)

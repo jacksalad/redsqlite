@@ -1,6 +1,8 @@
 package services
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/redjack/redsqlite/domain"
 	"github.com/redjack/redsqlite/internal/identifier"
+	"github.com/redjack/redsqlite/internal/taskreg"
 	"github.com/redjack/redsqlite/repository"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -18,11 +21,12 @@ import (
 // 事务各自开，绝无跨库事务；目标侧失败整体回滚，源侧只读不受影响。
 type TransferService struct {
 	store *repository.Store
+	tasks *taskreg.Registry
 }
 
-// NewTransferService 创建传输服务。
-func NewTransferService(store *repository.Store) *TransferService {
-	return &TransferService{store: store}
+// NewTransferService 创建传输服务。tasks 用于登记传输这类长任务（可中止、带进度）。
+func NewTransferService(store *repository.Store, tasks *taskreg.Registry) *TransferService {
+	return &TransferService{store: store, tasks: tasks}
 }
 
 // TransferProgressEvent 传输进度事件名；data 为
@@ -105,6 +109,16 @@ func (s *TransferService) PreviewTransfer(req domain.TransferRequest) (domain.Tr
 		preview.Warnings = append(preview.Warnings, fmt.Sprintf("外键引用的表在目标库不存在（%s）：之后向这张表写入数据前请先传输被引用表", names))
 	}
 
+	// 目标侧将执行的语句（表名已改写）。改写失败说明源 DDL 的形态不支持改名传输，
+	// 在预检期就报出来，而不是等传输执行到一半回滚
+	target, err := eng.TargetDDL(req, preview)
+	if err != nil {
+		return domain.TransferPreview{}, err
+	}
+	preview.TargetCreateDDL = target.CreateTable
+	preview.TargetIndexDDLs = target.Indexes
+	preview.TargetTriggerDDLs = target.Triggers
+
 	preview.Warnings = append(preview.Warnings, s.transferWarnings(req, preview)...)
 	return preview, nil
 }
@@ -170,10 +184,13 @@ func (s *TransferService) ApplyTransfer(req domain.TransferRequest) (domain.Tran
 	}
 
 	eng := repository.NewTransferRepository(s.store, req.SourceConnID, req.TargetConnID)
-	ctx, err := s.store.Context(req.TargetConnID)
+	base, err := s.store.Context(req.TargetConnID)
 	if err != nil {
 		return domain.TransferResult{}, err
 	}
+	// 登记在目标连接名下：关闭目标连接时一并取消
+	task, ctx := s.tasks.Start("transfer", req.TargetConnID, "传输到 "+req.TargetTable, base)
+	defer task.Done()
 
 	// 目标侧外键约束事务外切换（沿用表重建经验），单连接无并发窗口
 	targetSch := repository.NewSchemaRepository(s.store, req.TargetConnID)
@@ -189,6 +206,7 @@ func (s *TransferService) ApplyTransfer(req domain.TransferRequest) (domain.Tran
 
 	total := preview.RowCount
 	emit := func(phase string, copied int64) {
+		task.SetProgress(copied, total, phase)
 		app := application.Get()
 		if app == nil {
 			return // 单元测试环境无应用实例
@@ -201,6 +219,10 @@ func (s *TransferService) ApplyTransfer(req domain.TransferRequest) (domain.Tran
 
 	out, err := eng.Apply(ctx, req, emit)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			slog.Info("跨连接传输已取消并回滚", "target", req.TargetConnID+"."+req.TargetTable)
+			return domain.TransferResult{}, fmt.Errorf("传输已取消，目标库未改动")
+		}
 		slog.Error("跨连接传输失败", "source", req.SourceConnID+"."+req.SourceTable,
 			"target", req.TargetConnID+"."+req.TargetTable, "err", err)
 		return domain.TransferResult{}, err

@@ -65,6 +65,14 @@ export interface ColumnInfo {
 }
 
 /**
+ * ColumnMatch 按列名搜索的一个命中：哪个表/视图的哪一列（体验优化 5）。
+ */
+export interface ColumnMatch {
+    "table": string;
+    "column": string;
+}
+
+/**
  * ColumnSpec 新增列/新建表的列定义（前端表单输入，SQL 由后端生成）。
  */
 export interface ColumnSpec {
@@ -288,6 +296,12 @@ export interface QueryResult {
     "elapsedMs": number;
     "isQuery": boolean;
     "truncated": boolean;
+
+    /**
+     * 执行之后连接是否停在 SQL 页手动开启的事务里（BEGIN 之后还没 COMMIT / ROLLBACK）。
+     * 事务开着时界面要给出提示：之后的修改都归这个事务，别的程序也写不了这个库。
+     */
+    "inTransaction": boolean;
 }
 
 /**
@@ -315,12 +329,37 @@ export interface RedesignColumn {
 }
 
 /**
+ * RedesignObject 重建时会先删后建的对象（体验优化 8）：让用户在预览里看清楚
+ * 哪些索引/触发器会被重建、定义有没有变，而不是混在一长串重建语句里。
+ */
+export interface RedesignObject {
+    "name": string;
+    "sql": string;
+
+    /**
+     * 定义有变化时的说明（如"唯一约束重建为唯一索引"）
+     */
+    "note"?: string;
+}
+
+/**
  * RedesignPreview 表重建预览：依序执行的语句、提示与阻断原因。
  */
 export interface RedesignPreview {
     "sql": string[] | null;
     "warnings"?: string[] | null;
     "blocked"?: string;
+
+    /**
+     * 重建的索引（含由唯一约束生成的）与触发器（本表的 + 其他表上引用本表的）
+     */
+    "indexes"?: RedesignObject[] | null;
+    "triggers"?: RedesignObject[] | null;
+
+    /**
+     * 本次删除的现有外键（描述文本）
+     */
+    "removedForeignKeys"?: string[] | null;
 }
 
 /**
@@ -331,6 +370,56 @@ export interface SchemaInfo {
     "views": ViewInfo[] | null;
     "indexes": IndexInfo[] | null;
     "triggers": TriggerInfo[] | null;
+}
+
+/**
+ * Session 上次退出时的工作现场（体验优化 10）：打开着哪些库、哪个是激活的、
+ * SQL 页签里写了一半的语句。前端在状态变化后保存，启动时据此恢复。
+ */
+export interface Session {
+    /**
+     * 打开的数据库（绝对路径，按打开顺序）
+     */
+    "open": SessionDB[] | null;
+
+    /**
+     * 激活的数据库路径
+     */
+    "active"?: string;
+
+    /**
+     * SQL 页签的草稿
+     */
+    "tabs"?: SessionTab[] | null;
+}
+
+/**
+ * SessionDB 会话里的一个已打开数据库。
+ */
+export interface SessionDB {
+    "path": string;
+
+    /**
+     * 上次是以只读方式打开的，恢复时保持（默认安全优先：不能悄悄把只读的库变成可写）
+     */
+    "readOnly"?: boolean;
+}
+
+/**
+ * SessionTab 一个 SQL 页签的草稿。
+ */
+export interface SessionTab {
+    /**
+     * 所属数据库
+     */
+    "path": string;
+    "title"?: string;
+    "sql": string;
+
+    /**
+     * 保存时是否是当前页签
+     */
+    "active"?: boolean;
 }
 
 /**
@@ -367,6 +456,22 @@ export interface Settings {
      * 用反向布尔是因为旧版 settings.json 没有这个键，零值必须落在安全的一侧。
      */
     "exportRawCSV": boolean;
+
+    /**
+     * 启动时不恢复上次的工作现场（体验优化 10：默认恢复上次打开的库和 SQL 页签草稿）。
+     * 同样是反向布尔：旧版 settings.json 没有这个键，零值落在"恢复"这一侧。
+     */
+    "disableSessionRestore": boolean;
+}
+
+/**
+ * SqlSpan 语句在 SQL 原文中的位置，供前端"执行光标所在语句"与把报错位置映射回编辑器。
+ * 偏移是 UTF-16 code unit 下标（与 JS 字符串下标一致）：Start 是语句的第一个有效字符，
+ * End 在结束分号之后（最后一条没有分号时是文本末尾）。
+ */
+export interface SqlSpan {
+    "start": number;
+    "end": number;
 }
 
 /**
@@ -460,6 +565,12 @@ export interface TableDataRequest {
  */
 export interface TableInfo {
     "name": string;
+
+    /**
+     * Kind 表的类别（PRAGMA table_list 的 type）：virtual = 虚拟表，shadow = 虚拟表的影子表，
+     * 普通表为空。对象树据此把影子表折叠成只读，结构操作据此阻断（体验优化 5）。
+     */
+    "kind"?: string;
 }
 
 /**
@@ -495,6 +606,12 @@ export interface TableRedesign {
     "newTable": string;
     "columns": RedesignColumn[] | null;
     "addForeignKeys"?: ForeignKeySpec[] | null;
+
+    /**
+     * 要删除的现有外键，值为 PRAGMA foreign_key_list 的 id（复合外键的各列共用一个 id）；
+     * 没列出的现有外键原样保留（体验优化 8）
+     */
+    "dropForeignKeyIds"?: number[] | null;
 }
 
 /**
@@ -542,6 +659,15 @@ export interface TransferPreview {
     "targetTable": string;
     "blocked"?: string;
     "warnings"?: string[] | null;
+
+    /**
+     * 目标侧将执行的语句（体验优化 8）：表名已改写成目标表名（改名传输时索引/触发的
+     * ON 子句与自引用 REFERENCES 一并改写），只含勾选了要连带的索引/触发器。
+     * 预览展示的就是将要执行的，与引擎 Apply 出自同一份改写逻辑。
+     */
+    "targetCreateDdl"?: string;
+    "targetIndexDdls"?: string[] | null;
+    "targetTriggerDdls"?: string[] | null;
 }
 
 /**

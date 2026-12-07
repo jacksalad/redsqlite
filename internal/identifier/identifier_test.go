@@ -111,3 +111,41 @@ func TestSanitize(t *testing.T) {
 		}
 	}
 }
+
+// Suggest 用于把 CSV 表头改写成新表列名：连续的被替换字符折成一个 _，只去掉因替换产生的首尾 _。
+func TestSuggest(t *testing.T) {
+	cases := map[string]string{
+		"金额(元)":   "金额_元",
+		"_id":     "_id",
+		"a/b":     "a_b",
+		"count+1": "count_1",
+		"a//b":    "a_b",
+		"(a)":     "a",
+		"中 文":     "中 文",
+		"订单 ID":   "订单 ID",
+		",,,":     "",
+		"001":     "001",
+	}
+	for in, want := range cases {
+		if got := Suggest(in); got != want {
+			t.Errorf("Suggest(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// 非空结果必须能直接当新建名字用
+	for in, got := range cases {
+		if got == "" {
+			continue
+		}
+		if _, err := ValidateAndQuote(got); err != nil {
+			t.Errorf("Suggest(%q) = %q 未通过校验: %v", in, got, err)
+		}
+	}
+	// 结果必须能作为新建名字通过白名单，且不会切出半个多字节字符
+	long := strings.Repeat("中文列名", 40) + `+"`
+	if got := Suggest(long); len(got) > MaxIdent || !utf8.ValidString(got) {
+		t.Errorf("Suggest 结果应不超过 %d 字节且为合法 UTF-8: len=%d", MaxIdent, len(got))
+	}
+	if err := Validate(Suggest(long)); err != nil {
+		t.Errorf("Suggest 结果应通过 Validate: %q %v", Suggest(long), err)
+	}
+}

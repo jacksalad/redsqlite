@@ -10,13 +10,13 @@
     <Installer
         Path="redsqlite.exe"
         Arguments=""
-        InstallLocation="C:\Program Files\My Company\My Product">
+        InstallLocation="C:\Program Files\RedJACK\RedSQLite">
     </Installer>
     <PackageInformation
-        PackageName="My Product"
-        PackageDisplayName="My Product"
-        PublisherName="CN=My Company"
-        PublisherDisplayName="My Company"
+        PackageName="RedSQLite"
+        PackageDisplayName="RedSQLite"
+        PublisherName="CN=RedJACK"
+        PublisherDisplayName="RedJACK"
         Version="0.1.0.0"
         PackageDescription="A lightweight SQLite desktop client">
         <Capabilities>
@@ -25,9 +25,9 @@
         </Capabilities>
         <Applications>
             <Application
-                Id="com.example.redsqlite"
+                Id="com.redjack.redsqlite"
                 Description="A lightweight SQLite desktop client"
-                DisplayName="My Product"
+                DisplayName="RedSQLite"
                 ExecutableName="redsqlite.exe"
                 EntryPoint="Windows.FullTrustApplication">
                 
@@ -41,8 +41,8 @@
         </Dependencies>
         <Properties>
             <Framework>false</Framework>
-            <DisplayName>My Product</DisplayName>
-            <PublisherDisplayName>My Company</PublisherDisplayName>
+            <DisplayName>RedSQLite</DisplayName>
+            <PublisherDisplayName>RedJACK</PublisherDisplayName>
             <Description>A lightweight SQLite desktop client</Description>
             <Logo>Assets\AppIcon.png</Logo>
         </Properties>

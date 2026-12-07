@@ -3,12 +3,15 @@ import * as api from "../api";
 import type { DatabaseInfo, RecentEntry, SchemaInfo } from "../types";
 import { toastError, toastInfo } from "./toastStore";
 import { useTabsStore } from "./tabsStore";
+import { useUiStore } from "./uiStore";
 
 /** 单个已打开的数据库连接（V2.1 多库 Tab）。 */
 export interface Connection {
   id: string;
   info: DatabaseInfo;
   schema: SchemaInfo | null;
+  /** 停在 SQL 页手动开启的事务里（BEGIN 之后还没提交/回滚）：这期间的修改都归这个事务 */
+  inTransaction: boolean;
 }
 
 interface ConnectionsState {
@@ -21,7 +24,11 @@ interface ConnectionsState {
   open: (path?: string, readOnly?: boolean) => Promise<boolean>;
   /** 关闭连接并清理其全部 Tab。 */
   close: (id: string) => Promise<void>;
+  /** 关闭连接的入口（工具栏、连接标签的 ×）：有未提交的事务时先让用户确认。 */
+  requestClose: (id: string) => void;
   activate: (id: string) => void;
+  /** SQL 页每条语句执行结果带回的事务状态（见后端 QueryService.trackTx）。 */
+  setInTransaction: (connId: string, open: boolean) => void;
   refreshSchema: (id?: string) => Promise<void>;
   loadRecent: () => Promise<void>;
   removeRecent: (path: string) => Promise<void>;
@@ -65,7 +72,7 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
         // 结构加载失败不阻塞打开，可手动刷新
       }
       set((s) => ({
-        conns: [...s.conns, { id: info.connId, info, schema }],
+        conns: [...s.conns, { id: info.connId, info, schema, inTransaction: false }],
         activeId: info.connId,
         opening: false,
       }));
@@ -99,6 +106,24 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
     // 激活的连接若没有当前 Tab，则定位到该连接最近的 Tab（动作封装在 tabsStore）
     useTabsStore.getState().focusConn(id);
   },
+
+  requestClose: (id) => {
+    if (get().conns.find((c) => c.id === id)?.inTransaction) {
+      useUiStore.getState().setPendingClose(id);
+      return;
+    }
+    void get().close(id);
+  },
+
+  setInTransaction: (connId, open) =>
+    set((s) => {
+      // 状态没变（或连接已不在）就原样返回：不惊动订阅者
+      const conn = s.conns.find((c) => c.id === connId);
+      if (!conn || conn.inTransaction === open) return s;
+      return {
+        conns: s.conns.map((c) => (c.id === connId ? { ...c, inTransaction: open } : c)),
+      };
+    }),
 
   refreshSchema: async (id?: string) => {
     const connId = id ?? get().activeId;

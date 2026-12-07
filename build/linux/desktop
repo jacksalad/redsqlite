@@ -1,6 +1,6 @@
 [Desktop Entry]
 Version=1.0
-Name=My Product
+Name=RedSQLite
 Comment=A lightweight SQLite desktop client
 # The Exec line includes %u to pass the URL to the application
 Exec=/usr/local/bin/redsqlite.exe %u

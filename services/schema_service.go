@@ -9,6 +9,7 @@ import (
 	"github.com/redjack/redsqlite/domain"
 	"github.com/redjack/redsqlite/internal/identifier"
 	"github.com/redjack/redsqlite/internal/schemadsl"
+	"github.com/redjack/redsqlite/internal/taskreg"
 	"github.com/redjack/redsqlite/repository"
 )
 
@@ -17,11 +18,12 @@ import (
 // V2.1：所有方法以 connID 指定目标连接。
 type SchemaService struct {
 	store *repository.Store
+	tasks *taskreg.Registry
 }
 
-// NewSchemaService 创建结构服务。
-func NewSchemaService(store *repository.Store) *SchemaService {
-	return &SchemaService{store: store}
+// NewSchemaService 创建结构服务。tasks 用于登记表重建这类长任务（可中止、带进度）。
+func NewSchemaService(store *repository.Store, tasks *taskreg.Registry) *SchemaService {
+	return &SchemaService{store: store, tasks: tasks}
 }
 
 // bind 返回绑定到单个连接的仓库集合（每次调用构造，无共享状态）。
@@ -57,6 +59,11 @@ func (s *SchemaService) GetTableForeignKeys(connID string, tableName string) ([]
 // GetCompletionSchema 返回 表/视图名 → 列名列表（V2.3 SQL 编辑器补全）。
 func (s *SchemaService) GetCompletionSchema(connID string) (map[string][]string, error) {
 	return s.bind(connID).CompletionSchema()
+}
+
+// SearchColumns 按列名搜索，返回命中的 表/视图 → 列（体验优化 5：对象树的搜索框）。
+func (s *SchemaService) SearchColumns(connID string, query string) ([]domain.ColumnMatch, error) {
+	return s.bind(connID).schema.SearchColumns(query)
 }
 
 // PreviewCreateIndex 预览新建索引（V2.3）。Name 为空时自动命名（同名列索引去重后缀）。
@@ -371,6 +378,17 @@ func (b *boundSchema) buildTableOpPreview(op domain.TableOp) (domain.TableOpPrev
 	}
 	if typ != "table" {
 		return domain.TableOpPreview{Blocked: fmt.Sprintf("对象 %q 不是表，无法进行结构编辑", op.Table)}, nil
+	}
+	// 影子表（FTS / R-Tree 等虚拟表的内部表）由虚拟表自己维护，单独删改会让虚拟表损坏；
+	// 虚拟表本身不能增删改字段（SQLite 的限制），只允许整表改名与删除。
+	// 查不到类别时按普通表处理（交给后面的预检与 SQLite）
+	if meta, err := b.schema.GetTableMeta(op.Table); err == nil {
+		if meta.Kind == "shadow" {
+			return domain.TableOpPreview{Blocked: fmt.Sprintf("%q 是虚拟表的影子表，由虚拟表自己维护，不能单独修改或删除；请操作它所属的虚拟表", op.Table)}, nil
+		}
+		if meta.Kind == "virtual" && op.Kind != string(domain.OpRenameTable) && op.Kind != string(domain.OpDropTable) {
+			return domain.TableOpPreview{Blocked: fmt.Sprintf("%q 是虚拟表，不支持增删改字段；如需改动请删除后重新创建", op.Table)}, nil
+		}
 	}
 
 	switch domain.TableOpKind(op.Kind) {

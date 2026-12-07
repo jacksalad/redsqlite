@@ -7,7 +7,8 @@ import { Modal } from "./Modal";
 
 /** 单元格展示：NULL / BLOB / 截断文本 / 普通值（文档 6.3 / 13.3）。
  * onOpen 提供时（表数据页），点击 BLOB 徽标交给外部查看器（V2.5：
- * 图片预览 / 另存为 / 从文件替换）；否则用内置 Base64 弹窗（查询结果页）。 */
+ * 图片预览 / 另存为 / 从文件替换），被截断的长文本也能点开看全文（体验优化 7）；
+ * 否则用内置 Base64 弹窗（查询结果页）。 */
 export function CellView({ value, onOpen }: { value: CellValue; onOpen?: () => void }) {
   const [showBlob, setShowBlob] = useState(false);
 
@@ -37,9 +38,21 @@ export function CellView({ value, onOpen }: { value: CellValue; onOpen?: () => v
 
   if (isTruncatedMarker(value)) {
     return (
-      <span title={`文本过长已截断，实际 ${formatBytes(value.size)}`}>
+      <span
+        title={
+          onOpen
+            ? `文本过长，列表里只显示预览（实际 ${formatBytes(value.size)}）；点击查看全文`
+            : `文本过长已截断，实际 ${formatBytes(value.size)}`
+        }
+      >
         {value.value}
-        <span className="cell-truncated">…（已截断）</span>
+        {onOpen ? (
+          <button className="cell-truncated cell-truncated-link" onClick={onOpen}>
+            …（查看全文）
+          </button>
+        ) : (
+          <span className="cell-truncated">…（已截断）</span>
+        )}
       </span>
     );
   }

@@ -9,7 +9,9 @@ import * as ImportService from "./importservice.js";
 import * as QueryService from "./queryservice.js";
 import * as RecentService from "./recentservice.js";
 import * as SchemaService from "./schemaservice.js";
+import * as SessionService from "./sessionservice.js";
 import * as SettingsService from "./settingsservice.js";
+import * as TaskService from "./taskservice.js";
 import * as TransferService from "./transferservice.js";
 export {
     DataService,
@@ -20,6 +22,8 @@ export {
     QueryService,
     RecentService,
     SchemaService,
+    SessionService,
     SettingsService,
+    TaskService,
     TransferService
 };

@@ -129,7 +129,7 @@ func TestImport(t *testing.T) {
 		Path: path, Table: "users", HasHeader: true,
 		Mapping:     []string{"id", "name", "score"},
 		EmptyAsNull: true,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("Import 失败: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestImport(t *testing.T) {
 	_, err = Import(ctx, db, tabular.ImportRequest{
 		Path: path, Table: "users", HasHeader: true,
 		Mapping: []string{"id", "name", "score"},
-	})
+	}, nil)
 	if err == nil {
 		t.Error("主键冲突应报错")
 	}
@@ -222,7 +222,7 @@ func TestFormattedCellsReadRawValues(t *testing.T) {
 	if _, err := Import(context.Background(), db, tabular.ImportRequest{
 		Path: path, Table: "fmt", HasHeader: true,
 		Mapping: []string{"amount", "day", "ratio"},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("Import 失败: %v", err)
 	}
 	var amount, day string
@@ -232,5 +232,22 @@ func TestFormattedCellsReadRawValues(t *testing.T) {
 	}
 	if amount != "1234.5" || day != "45296" || ratio != 0.1234 {
 		t.Errorf("导入值被格式化污染: amount=%q day=%q ratio=%v", amount, day, ratio)
+	}
+}
+
+// 体验优化 3："导入到新表"的列定义推断对 Excel 同样生效（数值单元格按原始值参与推断）。
+func TestParseInfersColumns(t *testing.T) {
+	p, err := Parse(writeXlsx(t), "", true)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []tabular.ColumnDef{
+		{Name: "id", Type: tabular.TypeInteger}, {Name: "name", Type: tabular.TypeText}, {Name: "score", Type: tabular.TypeReal},
+	}
+	if !reflect.DeepEqual(p.Inferred, want) {
+		t.Errorf("推断的列定义应为 %+v，得到 %+v", want, p.Inferred)
+	}
+	if p.Encoding != "" || p.Delim != "" {
+		t.Errorf("Excel 不涉及编码与分隔符: %q %q", p.Encoding, p.Delim)
 	}
 }

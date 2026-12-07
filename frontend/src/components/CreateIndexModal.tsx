@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../api";
-import { toastError, toastSuccess } from "../stores/toastStore";
+import { toastError, toastSuccess, toastWarn } from "../stores/toastStore";
 import type { ColumnInfo, CreateIndexPreview } from "../types";
 import { Modal } from "./Modal";
 import { SqlPreviewModal } from "./TableOpFlow";
@@ -44,7 +44,7 @@ export function CreateIndexModal({
 
   const generate = async () => {
     if (selected.length === 0) {
-      toastError("至少选择一个索引列");
+      toastWarn("至少选择一个索引列");
       return;
     }
     setBusy(true);

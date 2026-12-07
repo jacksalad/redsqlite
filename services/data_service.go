@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/redjack/redsqlite/domain"
+	"github.com/redjack/redsqlite/internal/taskreg"
 	"github.com/redjack/redsqlite/repository"
 )
 
@@ -38,6 +39,7 @@ func (j *browseJob) superseded() bool {
 //     相对任何新的取数请求都已过期）。
 type DataService struct {
 	store *repository.Store
+	tasks *taskreg.Registry
 
 	mu     sync.Mutex
 	pages  map[string]*browseJob
@@ -45,8 +47,8 @@ type DataService struct {
 }
 
 // NewDataService 创建数据服务。
-func NewDataService(store *repository.Store) *DataService {
-	return &DataService{store: store}
+func NewDataService(store *repository.Store, tasks *taskreg.Registry) *DataService {
+	return &DataService{store: store, tasks: tasks}
 }
 
 // GetTableData 分页读取表数据。
@@ -75,18 +77,23 @@ func (s *DataService) GetTableData(connID string, req domain.TableDataRequest) (
 // CountTableRows 异步统计行数（V1.1：翻页不再阻塞在 COUNT(*) 上）。
 // 可同时带快速文本过滤与结构化筛选（V3.0）。
 // 每个连接同时只保留最新一次统计：新的统计开始前先中断该连接上进行中的旧统计。
+// 统计也登记到 taskreg（体验优化 2）：带筛选的大表统计是全表扫描，可以从全局任务界面中止。
 func (s *DataService) CountTableRows(connID string, table string, filter string, conditions []domain.FilterCondition) (int64, error) {
 	base, err := s.store.Context(connID)
 	if err != nil {
 		return 0, err
 	}
-	job, done := s.begin(&s.counts, connID, base)
+	task, taskCtx := s.tasks.Start("count", connID, "统计 "+table+" 的行数", base)
+	defer task.Done()
+
+	job, done := s.begin(&s.counts, connID, taskCtx)
 	defer done()
 
 	total, err := repository.NewDataRepository(s.store, connID).CountFiltered(job.ctx, table, filter, conditions)
 	if err != nil {
-		if job.superseded() {
-			slog.Debug("行数统计已被新请求取代", "connID", connID, "table", table)
+		if job.superseded() || errors.Is(context.Cause(job.ctx), taskreg.ErrCancelled) {
+			// 被取代或被用户取消：结果作废，与真正的失败区分开
+			slog.Debug("行数统计已被新请求取代或取消", "connID", connID, "table", table)
 			return 0, ErrSuperseded
 		}
 		slog.Error("统计行数失败", "table", table, "err", err)
@@ -167,6 +174,20 @@ func (s *DataService) GetCellBlob(connID string, table string, key map[string]an
 	content, err := repository.NewDataRepository(s.store, connID).GetCellBlob(ctx, table, key, column)
 	if err != nil {
 		slog.Error("读取单元格 BLOB 失败", "table", table, "column", column, "err", err)
+		return domain.BinaryContent{}, err
+	}
+	return content, nil
+}
+
+// GetCellText 读取单元格的完整文本（体验优化 7：列表里的长文本只有预览），按 UTF-8 字节 Base64 返回。
+func (s *DataService) GetCellText(connID string, table string, key map[string]any, column string) (domain.BinaryContent, error) {
+	ctx, err := s.store.Context(connID)
+	if err != nil {
+		return domain.BinaryContent{}, err
+	}
+	content, err := repository.NewDataRepository(s.store, connID).GetCellText(ctx, table, key, column)
+	if err != nil {
+		slog.Error("读取单元格文本失败", "table", table, "column", column, "err", err)
 		return domain.BinaryContent{}, err
 	}
 	return content, nil

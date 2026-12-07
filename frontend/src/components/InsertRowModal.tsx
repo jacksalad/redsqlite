@@ -2,9 +2,13 @@ import { useEffect, useState } from "react";
 import * as api from "../api";
 import { getErrorMessage } from "../api/errors";
 import { Modal } from "./Modal";
+import { ErrorBanner } from "./ErrorBanner";
 import { toastError, toastSuccess } from "../stores/toastStore";
 import type { ColumnInfo } from "../types";
-import { cellInputValue } from "../utils/cellInput";
+import { cellInputValue, hasTextAffinity } from "../utils/cellInput";
+
+/** 文本类字段的多行输入框最多显示的行数。 */
+const MAX_INPUT_ROWS = 6;
 
 interface InsertRowModalProps {
   connId: string;
@@ -13,7 +17,12 @@ interface InsertRowModalProps {
   onInserted: () => void;
 }
 
-/** 新增行表单（文档 6.4：自增主键留空、支持 NULL）。 */
+/** 文本类字段（TEXT 亲和或未声明类型）用多行输入框：单行 input 进不了换行（体验优化 4）。 */
+function isTextInput(c: ColumnInfo): boolean {
+  return hasTextAffinity(c.type) || !/(INT|REAL|FLOA|DOUB|NUMERIC|BOOL|DATE|TIME)/i.test(c.type ?? "");
+}
+
+/** 新增行表单（文档 6.4：自增主键可留空、支持 NULL）。 */
 export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRowModalProps) {
   const [columns, setColumns] = useState<ColumnInfo[] | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -35,7 +44,7 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
       .catch((err) => setError(getErrorMessage(err)));
   }, [table]);
 
-  /** INTEGER PRIMARY KEY 通常为自增列，默认留空（后端省略该列）。 */
+  /** INTEGER PRIMARY KEY 通常为自增列：留空由 SQLite 分配，也可以显式填写（体验优化 4）。 */
   const isAutoIncrement = (c: ColumnInfo) =>
     c.primaryKey && /integer/i.test(c.type);
 
@@ -45,9 +54,10 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
     try {
       const payload: Record<string, unknown> = {};
       for (const c of columns ?? []) {
-        if (isAutoIncrement(c)) continue; // 留空让 SQLite 自增
         const raw = values[c.name] ?? "";
         const text = raw.trim();
+        // 自增主键留空：省略该列，让 SQLite 分配
+        if (isAutoIncrement(c) && text === "") continue;
         if (nulls[c.name]) {
           if (!c.notNull) payload[c.name] = null;
           continue;
@@ -91,7 +101,7 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
         </>
       }
     >
-      {error && <div className="error-banner">{error}</div>}
+      {error && <ErrorBanner message={error} />}
       {!columns ? (
         <p className="muted">加载字段中…</p>
       ) : (
@@ -104,15 +114,27 @@ export function InsertRowModal({ connId, table, onClose, onInserted }: InsertRow
                   {c.type || "ANY"}
                   {c.primaryKey ? " · PK" : ""}
                   {c.notNull ? " · NOT NULL" : ""}
-                  {isAutoIncrement(c) ? " · 自增（留空）" : ""}
+                  {isAutoIncrement(c) ? " · 自增（留空自动生成）" : ""}
                 </span>
               </label>
-              <input
-                value={values[c.name] ?? ""}
-                disabled={isAutoIncrement(c) || nulls[c.name]}
-                placeholder={isAutoIncrement(c) ? "自动生成" : ""}
-                onChange={(e) => setValues((v) => ({ ...v, [c.name]: e.target.value }))}
-              />
+              {isTextInput(c) ? (
+                <textarea
+                  rows={Math.min(MAX_INPUT_ROWS, Math.max(1, (values[c.name] ?? "").split("\n").length))}
+                  wrap="off"
+                  spellCheck={false}
+                  value={values[c.name] ?? ""}
+                  disabled={nulls[c.name] || undefined}
+                  placeholder={isAutoIncrement(c) ? "留空则自动生成" : ""}
+                  onChange={(e) => setValues((v) => ({ ...v, [c.name]: e.target.value }))}
+                />
+              ) : (
+                <input
+                  value={values[c.name] ?? ""}
+                  disabled={nulls[c.name] || undefined}
+                  placeholder={isAutoIncrement(c) ? "留空则自动生成" : ""}
+                  onChange={(e) => setValues((v) => ({ ...v, [c.name]: e.target.value }))}
+                />
+              )}
               <label className="null-toggle" title="写入 NULL">
                 <input
                   type="checkbox"

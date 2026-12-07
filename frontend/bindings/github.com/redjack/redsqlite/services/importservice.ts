@@ -20,6 +20,8 @@ import * as xlsximport$0 from "../internal/xlsximport/models.js";
 
 /**
  * Import 按列映射把表格数据导入目标表（单个事务，失败整体回滚）。
+ * req.NewTable 非空时是"导入到新表"：建表与导入在同一事务里，任一步失败都不留痕迹。
+ * 导入是长任务：登记到 taskreg，可中止（中止即回滚）并带进度。
  */
 export function Import(connID: string, req: tabular$0.ImportRequest): $CancellablePromise<tabular$0.Result> {
     return $Call.ByID(1369254224, connID, req);
@@ -43,7 +45,8 @@ export function PickImportFile(): $CancellablePromise<string> {
 /**
  * PreviewImport 预览表格前 50 行。按扩展名路由：.xlsx/.xlsm 走 Excel
  * （sheet 为空时用第一个工作表），其余走 CSV。hasHeader 为 true 时首行作为列名。
+ * encoding / delim 只对 CSV 生效：空 = 自动识别，预览的 Encoding / Delim 报告实际采用的值。
  */
-export function PreviewImport(path: string, sheet: string, hasHeader: boolean): $CancellablePromise<tabular$0.Preview> {
-    return $Call.ByID(2519043834, path, sheet, hasHeader);
+export function PreviewImport(path: string, sheet: string, hasHeader: boolean, encoding: string, delim: string): $CancellablePromise<tabular$0.Preview> {
+    return $Call.ByID(2519043834, path, sheet, hasHeader, encoding, delim);
 }

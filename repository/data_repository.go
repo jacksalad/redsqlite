@@ -33,13 +33,13 @@ func NewDataRepository(store *Store, connID string) *DataRepository {
 }
 
 // KeyColumns 返回行定位列：优先主键，其次 rowid；不可编辑时返回 nil。
-// 返回 (keyColumns, editable, err)。
+// 返回 (keyColumns, editable, err)。影子表一律不可编辑（见 shadowReason）。
 func (r *DataRepository) KeyColumns(table string) ([]string, bool, error) {
 	isView, err := r.schema.IsView(table)
 	if err != nil {
 		return nil, false, err
 	}
-	if isView {
+	if isView || r.shadowReason(table) != "" {
 		return nil, false, nil
 	}
 
@@ -64,6 +64,17 @@ func (r *DataRepository) KeyColumns(table string) ([]string, bool, error) {
 		return []string{identifier.RowidName}, true, nil
 	}
 	return nil, false, nil
+}
+
+// shadowReason 表是影子表（FTS / R-Tree 等虚拟表的内部表）时返回给用户的说明，否则返回空串。
+// 影子表由虚拟表自己维护，直接增删改会让虚拟表损坏，所以一律只读（体验优化 5）。
+// 查不到类别（表不存在等）时返回空串，交给后面的校验报错。
+func (r *DataRepository) shadowReason(table string) string {
+	meta, err := r.schema.GetTableMeta(table)
+	if err != nil || meta.Kind != "shadow" {
+		return ""
+	}
+	return fmt.Sprintf("%q 是虚拟表的影子表，由虚拟表自己维护，不能直接写入；请操作它所属的虚拟表", table)
 }
 
 // escapeLike 转义 LIKE 通配符。
@@ -586,6 +597,9 @@ func (r *DataRepository) InsertRow(ctx context.Context, table string, values map
 	if r.store.ReadOnly(r.connID) {
 		return 0, fmt.Errorf("数据库以只读方式打开，无法写入")
 	}
+	if reason := r.shadowReason(table); reason != "" {
+		return 0, errors.New(reason)
+	}
 
 	columns, err := r.schema.GetTableColumns(table)
 	if err != nil {
@@ -695,6 +709,9 @@ func (r *DataRepository) UpdateCell(ctx context.Context, table string, key map[s
 	if r.store.ReadOnly(r.connID) {
 		return 0, fmt.Errorf("数据库以只读方式打开，无法写入")
 	}
+	if reason := r.shadowReason(table); reason != "" {
+		return 0, errors.New(reason)
+	}
 
 	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
@@ -753,6 +770,9 @@ func (r *DataRepository) DeleteRows(ctx context.Context, table string, keys []ma
 	}
 	if r.store.ReadOnly(r.connID) {
 		return 0, fmt.Errorf("数据库以只读方式打开，无法写入")
+	}
+	if reason := r.shadowReason(table); reason != "" {
+		return 0, errors.New(reason)
 	}
 	if len(keys) == 0 {
 		return 0, fmt.Errorf("没有选择要删除的行")
@@ -864,6 +884,81 @@ func (r *DataRepository) GetCellBlob(ctx context.Context, table string, key map[
 	return domain.BinaryContent{Size: int64(len(data)), B64: base64.StdEncoding.EncodeToString(data)}, nil
 }
 
+// GetCellText 读取单元格的完整文本，按 UTF-8 字节 Base64 返回（体验优化 7）。
+// 列表里的长文本只有预览（cell 的截断标记），查看全文 / 另存 / 编辑全文需要完整内容。
+// 只接受文本类型的值，NULL 与其他存储类型报错；超过 32 MB 拒绝读取。
+// 传字节而不是字符串：另存要与库里的字节完全一致（文本里可能有非法 UTF-8 序列），
+// 经 JSON 传字符串会把它们悄悄替换成替换符。
+func (r *DataRepository) GetCellText(ctx context.Context, table string, key map[string]any, column string) (domain.BinaryContent, error) {
+	db, err := r.store.DB(r.connID)
+	if err != nil {
+		return domain.BinaryContent{}, err
+	}
+
+	quotedTable, err := identifier.QuoteExisting(table)
+	if err != nil {
+		return domain.BinaryContent{}, fmt.Errorf("表名非法: %w", err)
+	}
+	// 与 GetCellBlob 一样先确认列真实存在（双引号里不存在的列会退化成字符串字面量）
+	exists, err := r.columnExists(table, column)
+	if err != nil {
+		return domain.BinaryContent{}, err
+	}
+	if !exists {
+		return domain.BinaryContent{}, fmt.Errorf("列 %q 不存在于表 %q", column, table)
+	}
+	quotedColumn := identifier.Quote(column)
+
+	if err := r.checkRowKeys(table, key); err != nil {
+		return domain.BinaryContent{}, err
+	}
+	whereSQL, whereArgs, err := buildRowSelector(key)
+	if err != nil {
+		return domain.BinaryContent{}, err
+	}
+
+	// 先查类型与长度判限、再取内容。长度用 length(CAST(col AS BLOB)) 数字节：
+	// length(col) 对文本数的是字符，多字节文本会被低估
+	var typ sql.NullString
+	var size sql.NullInt64
+	var isNull int64
+	if err := db.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT typeof(%s), length(CAST(%s AS BLOB)), (%s IS NULL) FROM %s WHERE %s LIMIT 1",
+			quotedColumn, quotedColumn, quotedColumn, quotedTable, whereSQL),
+		whereArgs...,
+	).Scan(&typ, &size, &isNull); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.BinaryContent{}, fmt.Errorf("没有匹配的行（行可能已被修改或删除）")
+		}
+		return domain.BinaryContent{}, fmt.Errorf("读取单元格失败: %w", err)
+	}
+	if isNull == 1 {
+		return domain.BinaryContent{}, fmt.Errorf("该单元格为 NULL")
+	}
+	if typ.String != "text" {
+		return domain.BinaryContent{}, fmt.Errorf("该单元格不是文本（存储类型 %s）", typ.String)
+	}
+	if !size.Valid || size.Int64 > maxBlobTransferBytes {
+		return domain.BinaryContent{}, fmt.Errorf("文本长度超过 %d MB，不支持在线查看/另存", maxBlobTransferBytes/(1<<20))
+	}
+
+	var text sql.NullString
+	if err := db.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT %s FROM %s WHERE %s LIMIT 1", quotedColumn, quotedTable, whereSQL),
+		whereArgs...,
+	).Scan(&text); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.BinaryContent{}, fmt.Errorf("没有匹配的行（行可能已被修改或删除）")
+		}
+		return domain.BinaryContent{}, fmt.Errorf("读取单元格失败: %w", err)
+	}
+	data := []byte(text.String)
+	if int64(len(data)) > maxBlobTransferBytes {
+		return domain.BinaryContent{}, fmt.Errorf("文本长度超过 %d MB，不支持在线查看/另存", maxBlobTransferBytes/(1<<20))
+	}
+	return domain.BinaryContent{Size: int64(len(data)), B64: base64.StdEncoding.EncodeToString(data)}, nil
+}
+
 // maxBlobTransferBytes 单个 BLOB 在线查看/另存的大小上限。
 const maxBlobTransferBytes = int64(32 << 20)
 
@@ -878,6 +973,9 @@ func (r *DataRepository) DuplicateRows(ctx context.Context, table string, keys [
 	}
 	if r.store.ReadOnly(r.connID) {
 		return 0, fmt.Errorf("数据库以只读方式打开，无法写入")
+	}
+	if reason := r.shadowReason(table); reason != "" {
+		return 0, errors.New(reason)
 	}
 	if len(keys) == 0 {
 		return 0, fmt.Errorf("没有选择要复制的行")

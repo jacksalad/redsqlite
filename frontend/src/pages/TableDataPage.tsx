@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Download, Filter, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import * as api from "../api";
-import { getErrorMessage } from "../api/errors";
+import { getErrorMessage, isCancelledError } from "../api/errors";
 import { DataGrid, type EditingCell, type GridSort } from "../components/DataGrid";
 import { Pagination } from "../components/Pagination";
+import { ErrorBanner } from "../components/ErrorBanner";
 import { ConfirmDialog } from "../components/Modal";
 import { InsertRowModal } from "../components/InsertRowModal";
-import { BlobViewerModal } from "../components/BlobViewerModal";
+import { CellViewerModal, type CellViewerKind } from "../components/CellViewerModal";
 import { useConnectionsStore } from "../stores/connectionsStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { toastError, toastInfo, toastSuccess } from "../stores/toastStore";
+import { toastError, toastInfo, toastSuccess, toastWarn } from "../stores/toastStore";
 import { FilterOp, type CellValue, type FilterCondition, type TableData, type Tab } from "../types";
 import { ROWID_COLUMN } from "../utils/constants";
 import { keyMapOfRow, keyOfRow } from "../utils/rowKeys";
@@ -85,10 +86,16 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
   const [insertOpen, setInsertOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   /** 打开查看器的 BLOB 单元格（V2.5）。 */
-  const [blobCell, setBlobCell] = useState<{ rowKey: string; column: string } | null>(null);
+  const [viewerCell, setViewerCell] = useState<{ rowKey: string; column: string; kind: CellViewerKind } | null>(
+    null,
+  );
 
   const readOnlyNote =
     useConnectionsStore((s) => s.conns.find((c) => c.id === connId)?.info.readOnly) ?? false;
+  /** 影子表（虚拟表的内部表）只读：提示语与"缺少行定位字段"区分开（体验优化 5）。 */
+  const tableKind = useConnectionsStore(
+    (s) => s.conns.find((c) => c.id === connId)?.schema?.tables?.find((t) => t.name === table)?.kind,
+  );
 
   const load = useCallback(
     async (opts?: {
@@ -331,7 +338,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
     if (!keyMap) return;
     // __rowid__ 不可编辑；keyColumns 中的主键列不允许编辑（避免破坏行定位）
     if (column === ROWID_COLUMN || keyColumns.includes(column)) {
-      toastError("行定位字段（主键 / rowid）不可编辑，请使用 SQL 修改");
+      toastWarn("行定位字段（主键 / rowid）不可编辑，请使用 SQL 修改");
       setEditing(null);
       return;
     }
@@ -386,7 +393,9 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
         );
       }
     } catch (err) {
-      toastError(err);
+      // 从任务指示器中止的导出不是失败
+      if (isCancelledError(err)) toastInfo(getErrorMessage(err));
+      else toastError(err);
     }
   };
 
@@ -550,10 +559,12 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
         <div className="notice">
           {readOnlyNote
             ? "数据库以只读方式打开，仅可浏览数据。"
-            : "当前对象仅支持浏览（视图或缺少可靠行定位字段）。如需修改数据请通过 SQL 查询页执行。"}
+            : tableKind === "shadow"
+              ? "影子表由虚拟表自己维护，只能浏览；要改动请操作它所属的虚拟表。"
+              : "当前对象仅支持浏览（视图或缺少可靠行定位字段）。如需修改数据请通过 SQL 查询页执行。"}
         </div>
       )}
-      {error && <div className="error-banner">{error}</div>}
+      {error && <ErrorBanner message={error} />}
 
       <div className="page-body">
         {data ? (
@@ -562,6 +573,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
             columnTypes={data.columnTypes ?? undefined}
             rows={rows}
             rowKeys={rowKeys}
+            rowNumberOffset={(nav.page - 1) * pageSize}
             sort={sort}
             onSort={onSortClick}
             selectable={editable}
@@ -574,7 +586,9 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
             onCommitEdit={(rowKey, column, value) => void commitEdit(rowKey, column, value)}
             onCancelEdit={() => setEditing(null)}
             isColumnEditable={(column) => column !== ROWID_COLUMN && !keyColumns.includes(column)}
-            onOpenBlob={(rowKey, column) => setBlobCell({ rowKey, column })}
+            onOpenBlob={(rowKey, column) => setViewerCell({ rowKey, column, kind: "blob" })}
+            onOpenText={(rowKey, column) => setViewerCell({ rowKey, column, kind: "text" })}
+            onCopy={toastInfo}
             emptyText={filter || conditions.length > 0 ? "没有匹配过滤条件的数据" : "表中没有数据"}
           />
         ) : (
@@ -597,6 +611,9 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
             onJump={jumpPage}
             onPageSize={changePageSize}
           />
+          <span className="elapsed grid-hint" title="先点击任意单元格，再用键盘操作">
+            方向键移动 · Enter 编辑 · Shift+Enter 查看全文 · Ctrl+C 复制单元格 · Ctrl+Shift+C 复制勾选的行
+          </span>
           <span className="elapsed">查询耗时 {data.elapsedMs} ms</span>
         </div>
       )}
@@ -610,18 +627,20 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
         />
       )}
 
-      {blobCell && data && (
-        <BlobViewerModal
+      {viewerCell && data && (
+        <CellViewerModal
           connId={connId}
           table={table}
-          keyMap={keyValueMap.get(blobCell.rowKey) ?? {}}
-          column={blobCell.column}
+          keyMap={keyValueMap.get(viewerCell.rowKey) ?? {}}
+          column={viewerCell.column}
+          columnType={data.columnTypes?.[data.columns?.indexOf(viewerCell.column) ?? -1]}
+          kind={viewerCell.kind}
           editable={
             editable &&
-            blobCell.column !== ROWID_COLUMN &&
-            !keyColumns.includes(blobCell.column)
+            viewerCell.column !== ROWID_COLUMN &&
+            !keyColumns.includes(viewerCell.column)
           }
-          onClose={() => setBlobCell(null)}
+          onClose={() => setViewerCell(null)}
           onSaved={() => void load({ recount: true })}
         />
       )}

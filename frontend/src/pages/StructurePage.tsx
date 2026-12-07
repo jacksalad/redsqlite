@@ -4,6 +4,7 @@ import * as api from "../api";
 import { getErrorMessage } from "../api/errors";
 import { ContextMenu } from "../components/ContextMenu";
 import { CreateIndexModal } from "../components/CreateIndexModal";
+import { ErrorBanner } from "../components/ErrorBanner";
 import { RedesignModal } from "../components/RedesignModal";
 import { useTableOpFlow } from "../components/TableOpFlow";
 import { useConnectionsStore } from "../stores/connectionsStore";
@@ -110,7 +111,7 @@ export function StructurePage({ tab, active }: { tab: Tab; active: boolean }) {
         </div>
       </div>
 
-      {error && <div className="error-banner">{error}</div>}
+      {error && <ErrorBanner message={error} />}
 
       {structure && (
         <div className="structure-body">

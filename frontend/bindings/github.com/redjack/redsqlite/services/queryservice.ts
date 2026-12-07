@@ -3,6 +3,7 @@
 
 /**
  * QueryService 执行任意 SQL（文档 7.5）。V2.1：按 connID 执行与取消。
+ * 查询同时登记到 taskreg（体验优化 2）：全局任务界面能看到并中止它。
  * @module
  */
 
@@ -42,4 +43,12 @@ export function ExecuteBatch(connID: string, sqlText: string): $CancellablePromi
  */
 export function Preview(sqlText: string): $CancellablePromise<domain$0.StatementPreview[] | null> {
     return $Call.ByID(1990944474, sqlText);
+}
+
+/**
+ * StatementSpans 返回各语句在 SQL 原文中的位置（UTF-16 下标），供前端"执行光标所在语句"。
+ * 纯文本分析，与连接无关；空输入返回空切片。
+ */
+export function StatementSpans(sqlText: string): $CancellablePromise<domain$0.SqlSpan[] | null> {
+    return $Call.ByID(2062705416, sqlText);
 }

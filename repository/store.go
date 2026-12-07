@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -129,7 +130,7 @@ func (s *Store) Open(path string, enableWAL bool, forceReadOnly bool) (domain.Da
 	var version string
 	if err := db.QueryRow(`SELECT sqlite_version()`).Scan(&version); err != nil {
 		db.Close()
-		return domain.DatabaseInfo{}, fmt.Errorf("打开数据库失败（文件可能已损坏）: %w", err)
+		return domain.DatabaseInfo{}, openError(err)
 	}
 
 	s.mu.Lock()
@@ -207,6 +208,19 @@ func (s *Store) Count() int {
 	return len(s.conns)
 }
 
+// IsOpen 判断该路径当前是否有打开的连接（按 pathKey 归一化比较）。
+// 新建数据库要覆盖已有文件之前用它拦一道：正在使用的文件被删掉后，连接会指向已删除的数据。
+func (s *Store) IsOpen(path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.byPath[pathKey(abs)]
+	return ok
+}
+
 // lookup 返回指定连接。
 func (s *Store) lookup(id string) (*Conn, error) {
 	s.mu.Lock()
@@ -235,6 +249,43 @@ func (s *Store) Context(id string) (context.Context, error) {
 		return nil, err
 	}
 	return c.baseCtx, nil
+}
+
+// ExportConn 返回导出用的读连接与收尾函数。WAL 库与只读库给一个独立的只读连接：
+// 导出不占住主连接，导出期间浏览照常（WAL 下读写互不阻塞，只读库没有写入）。
+// 回滚日志模式的可写库仍返回主连接本身——独立读连接会让主连接的写入等到
+// busy_timeout 超时才失败，宁可让它们排队。独立连接打开失败时同样退回主连接。
+// 调用方必须在导出结束后调用 release（沿用主连接时为空操作）。
+func (s *Store) ExportConn(id string) (db *sql.DB, release func(), err error) {
+	c, err := s.lookup(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !c.readOnly {
+		var journal string
+		if err := c.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+			return nil, nil, fmt.Errorf("读取日志模式失败: %w", err)
+		}
+		if !strings.EqualFold(journal, "wal") {
+			return c.db, func() {}, nil
+		}
+	}
+	dsn, err := buildDSN(c.path, true, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	ro, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return c.db, func() {}, nil
+	}
+	ro.SetMaxOpenConns(1)
+	ro.SetMaxIdleConns(1)
+	ro.SetConnMaxLifetime(0)
+	if err := ro.Ping(); err != nil {
+		_ = ro.Close()
+		return c.db, func() {}, nil
+	}
+	return ro, func() { _ = ro.Close() }, nil
 }
 
 // Path 返回连接的数据库绝对路径，未打开时为空串。
@@ -320,6 +371,33 @@ func (s *Store) Backup(ctx context.Context, connID string, dest string) (domain.
 		result.Size = st.Size()
 	}
 	return result, nil
+}
+
+// SQLite 主结果码（modernc.org/sqlite 不导出常量，数值取自 sqlite3.h）。
+const (
+	sqliteIOErr    = 10   // SQLITE_IOERR
+	sqliteCorrupt  = 11   // SQLITE_CORRUPT
+	sqliteNotADb   = 26   // SQLITE_NOTADB
+	resultCodeMask = 0xff // 主结果码 = 扩展结果码的低 8 位
+)
+
+// openError 归类连通性检查的失败。被其他连接锁住、文件打不开、内存不足都不是损坏——
+// 以前一律报"文件可能已损坏"（体验优化 9 实测：别的连接持有排他锁时等满 busy_timeout
+// 后就是这样报的）；只有读写错误、损坏、非数据库文件这几种才指向文件本身。
+func openError(err error) error {
+	var coder interface{ Code() int }
+	if !errors.As(err, &coder) {
+		return wrapOpenError(0, err)
+	}
+	return wrapOpenError(coder.Code()&resultCodeMask, err)
+}
+
+func wrapOpenError(rc int, err error) error {
+	switch rc {
+	case sqliteIOErr, sqliteCorrupt, sqliteNotADb:
+		return fmt.Errorf("打开数据库失败（文件可能已损坏）: %w", err)
+	}
+	return fmt.Errorf("打开数据库失败: %w", err)
 }
 
 func validateHeader(path string) error {

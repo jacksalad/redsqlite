@@ -1,12 +1,18 @@
 // 重新导出生成的领域模型，并补充 UI 专用类型。
 export * from "../../bindings/github.com/redjack/redsqlite/domain/models.js";
 export * from "../../bindings/github.com/redjack/redsqlite/internal/exporter/models.js";
+// 体验优化 2：长任务的描述来自 taskreg（类型名 Info 太泛，用别名）。
+export type {
+  Info as TaskInfo,
+} from "../../bindings/github.com/redjack/redsqlite/internal/taskreg/models.js";
 // V2.5：CSV / Excel 共用的表格导入模型来自 tabular（Result 与 exporter 冲突，用别名），
-// 工作表信息来自 xlsximport。
+// 工作表信息来自 xlsximport。体验优化 3：ColumnDef / NewTableSpec 是"导入到新表"的列定义。
 export type {
   Preview as ImportPreview,
   ImportRequest,
   Result as ImportResult,
+  ColumnDef as ImportColumnDef,
+  NewTableSpec as ImportNewTable,
 } from "../../bindings/github.com/redjack/redsqlite/internal/tabular/models.js";
 export type {
   SheetInfo,

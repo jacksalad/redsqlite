@@ -1,7 +1,10 @@
 package services
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -50,4 +53,44 @@ func TestFileServiceRoundtrip(t *testing.T) {
 		t.Error("非法 Base64 应报错")
 	}
 
+	// 覆盖已有文件：换成新内容，目录里不留临时文件
+	over := filepath.Join(dir, "over.bin")
+	if err := os.WriteFile(over, []byte("old content that is longer"), 0o644); err != nil {
+		t.Fatalf("准备文件失败: %v", err)
+	}
+	if err := svc.WriteFileBase64(over, "bmV3"); err != nil {
+		t.Fatalf("覆盖失败: %v", err)
+	}
+	if data, err := os.ReadFile(over); err != nil || string(data) != "new" {
+		t.Errorf("覆盖后应是新内容，得到 %q err=%v", data, err)
+	}
+
+	// 目标文件被别的程序占着、替换不了：原文件必须原样保留，也不留半截文件或临时文件
+	if runtime.GOOS != "windows" {
+		t.Skip("以下用例依赖 Windows 的文件共享语义")
+	}
+	locked := filepath.Join(dir, "locked.bin")
+	if err := os.WriteFile(locked, []byte("keep me"), 0o644); err != nil {
+		t.Fatalf("准备文件失败: %v", err)
+	}
+	handle, err := os.Open(locked)
+	if err != nil {
+		t.Fatalf("打开文件失败: %v", err)
+	}
+	t.Cleanup(func() { handle.Close() })
+	if err := svc.WriteFileBase64(locked, "Y2hhbmdlZA=="); err == nil {
+		t.Error("目标被占用时写入应失败")
+	}
+	if data, err := os.ReadFile(locked); err != nil || string(data) != "keep me" {
+		t.Errorf("写入失败时原文件不应改动，得到 %q err=%v", data, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读目录失败: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Errorf("不应留下临时文件: %s", e.Name())
+		}
+	}
 }

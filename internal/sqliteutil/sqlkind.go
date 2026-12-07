@@ -158,69 +158,17 @@ var triggerHeadRe = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?T
 // 分号必须位于字符串与注释之外；注释会被去除，返回的语句均已
 // 去除首尾空白与结尾分号，空语句不会出现。空输入返回空切片。
 //
-// 触发器（CREATE [TEMP|TEMPORARY] TRIGGER … BEGIN … END）体内也有分号：
-// 识别到触发器开头后，只有与 BEGIN 配对的顶层 END 之后的分号才是语句结束。
-// 体内 CASE … END 的 END 不闭合触发器体（按 CASE 深度抵消），引号内的
-// 关键字不参与计数。
+// 边界由 scanSpans 在原文上划定（规则见该函数），这里只负责整理输出文本；
+// 需要语句在原文中的位置时用 StatementSpans，两者不会给出不同的划分。
 func SplitStatements(sql string) []string {
-	s := stripComments(sql)
 	var out []string
-	start := -1
-	trigger := false   // 当前语句是触发器：体内的分号不断句
-	bodyEnded := false // 触发器体已由与 BEGIN 配对的 END 闭合
-	caseDepth := 0     // 触发器语句中尚未闭合的 CASE 层数
-	flush := func(end int) {
-		if start < 0 {
-			return
-		}
-		stmt := strings.TrimSpace(s[start:end])
+	for _, sp := range scanSpans(sql) {
+		stmt := strings.TrimSpace(stripComments(sql[sp.start:sp.end]))
 		stmt = strings.TrimSpace(strings.TrimSuffix(stmt, ";"))
 		if stmt != "" {
 			out = append(out, stmt)
 		}
-		start = -1
 	}
-	for i := 0; i < len(s); {
-		c := s[i]
-		if start < 0 {
-			if c == ';' || isSpace(c) {
-				i++
-				continue
-			}
-			start = i
-			trigger = triggerHeadRe.MatchString(s[i:])
-			bodyEnded = false
-			caseDepth = 0
-		}
-		switch {
-		case c == '\'' || c == '"' || c == '`' || c == '[':
-			i = skipQuoted(s, i)
-		case trigger && isIdentByte(c):
-			j := i
-			for j < len(s) && isIdentByte(s[j]) {
-				j++
-			}
-			switch strings.ToUpper(s[i:j]) {
-			case "CASE":
-				caseDepth++
-			case "END":
-				if caseDepth > 0 {
-					caseDepth--
-				} else {
-					bodyEnded = true
-				}
-			}
-			i = j
-		case c == ';':
-			if !trigger || bodyEnded {
-				flush(i + 1)
-			}
-			i++
-		default:
-			i++
-		}
-	}
-	flush(len(s))
 	return out
 }
 

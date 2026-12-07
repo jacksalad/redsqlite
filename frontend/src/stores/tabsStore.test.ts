@@ -63,3 +63,48 @@ describe("tabsStore 的 Tab 归属", () => {
     expect(useTabsStore.getState().activeId).toBeNull();
   });
 });
+
+// 体验优化 10：会话恢复时按草稿重建 SQL 页签。
+describe("tabsStore 的 SQL 页签", () => {
+  beforeEach(() => {
+    useTabsStore.setState({ tabs: [], activeId: null });
+  });
+
+  it("restoreSqlTabs 按草稿重建页签，标题与内容原样，当前页签不变", () => {
+    useTabsStore.getState().openTable("c1", "a");
+    const before = useTabsStore.getState().activeId;
+    const ids = useTabsStore.getState().restoreSqlTabs([
+      { connId: "c1", title: "查询 1", sql: "SELECT 1;" },
+      { connId: "c2", title: "查询 3", sql: "SELECT 2;" },
+    ]);
+    const tabs = useTabsStore.getState().tabs;
+    expect(tabs.slice(1).map((t) => [t.kind, t.connId, t.title, t.sql])).toEqual([
+      ["sql", "c1", "查询 1", "SELECT 1;"],
+      ["sql", "c2", "查询 3", "SELECT 2;"],
+    ]);
+    expect(tabs.slice(1).map((t) => t.id)).toEqual(ids);
+    expect(new Set(ids).size).toBe(2);
+    expect(useTabsStore.getState().activeId).toBe(before);
+  });
+
+  it("restoreSqlTabs 传空列表时什么都不加", () => {
+    useTabsStore.getState().openTable("c1", "a");
+    expect(useTabsStore.getState().restoreSqlTabs([])).toEqual([]);
+    expect(useTabsStore.getState().tabs).toHaveLength(1);
+  });
+
+  it("新建查询页签的编号取最大值 + 1：关掉再新建不会重名", () => {
+    const newSql = useTabsStore.getState().newSqlTab;
+    newSql("c1"); // 查询 1
+    newSql("c1"); // 查询 2
+    newSql("c1"); // 查询 3
+    const tabs = useTabsStore.getState().tabs;
+    // 关掉第 2 个，再关掉第 3 个：只剩"查询 1"，此时按个数编号会得到"查询 2"没问题，
+    // 但 [查询 2, 查询 3] 的情形按个数会得到第二个"查询 3"
+    useTabsStore.getState().closeTab(tabs[0].id);
+    newSql("c1");
+    const titles = useTabsStore.getState().tabs.map((t) => t.title);
+    expect(titles).toEqual(["查询 2", "查询 3", "查询 4"]);
+    expect(new Set(titles).size).toBe(3);
+  });
+});

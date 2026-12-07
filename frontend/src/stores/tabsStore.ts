@@ -1,6 +1,13 @@
 import { create } from "zustand";
 import type { Tab, TabKind } from "../types";
 
+/** 会话里存下的一条 SQL 页签草稿（utils/session 负责与连接路径对应）。 */
+export interface SqlDraft {
+  connId: string;
+  title: string;
+  sql: string;
+}
+
 interface TabsState {
   tabs: Tab[];
   activeId: string | null;
@@ -8,6 +15,8 @@ interface TabsState {
   openTable: (connId: string, name: string) => void;
   openStructure: (connId: string, name: string) => void;
   newSqlTab: (connId: string) => void;
+  /** 会话恢复（体验优化 10）：按草稿重建 SQL 页签（标题与内容原样），不改变当前页签；返回新页签的 id。 */
+  restoreSqlTabs: (entries: SqlDraft[]) => string[];
   activate: (id: string) => void;
   closeTab: (id: string) => void;
   /** 连接激活时把 Tab 焦点切到该连接最近的 Tab（无则置空）。 */
@@ -76,7 +85,12 @@ export const useTabsStore = create<TabsState>((set, get) => ({
   },
 
   newSqlTab: (connId) => {
-    const n = get().tabs.filter((t) => t.connId === connId && t.kind === "sql").length + 1;
+    // 编号取现有最大值 + 1 而不是个数 + 1：关掉中间的页签再新建会得到重名的"查询 N"
+    const n =
+      get().tabs.reduce((max, t) => {
+        if (t.connId !== connId || t.kind !== "sql") return max;
+        return Math.max(max, Number(/^查询 (\d+)$/.exec(t.title)?.[1] ?? 0));
+      }, 0) + 1;
     const tab: Tab = {
       id: `sql-${connId}-${nextSeq++}`,
       connId,
@@ -85,6 +99,20 @@ export const useTabsStore = create<TabsState>((set, get) => ({
       sql: "",
     };
     set((s) => ({ tabs: [...s.tabs, tab], activeId: tab.id }));
+  },
+
+  restoreSqlTabs: (entries) => {
+    const created: Tab[] = entries.map((e) => ({
+      id: `sql-${e.connId}-${nextSeq++}`,
+      connId: e.connId,
+      kind: "sql",
+      title: e.title,
+      sql: e.sql,
+    }));
+    if (created.length > 0) {
+      set((s) => ({ tabs: [...s.tabs, ...created] }));
+    }
+    return created.map((t) => t.id);
   },
 
   activate: (id) => set({ activeId: id }),

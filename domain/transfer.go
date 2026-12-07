@@ -25,6 +25,12 @@ type TransferPreview struct {
 	TargetTable string   `json:"targetTable"` // 解析后的目标表名（去空白）
 	Blocked     string   `json:"blocked,omitempty"`
 	Warnings    []string `json:"warnings,omitempty"`
+	// 目标侧将执行的语句（体验优化 8）：表名已改写成目标表名（改名传输时索引/触发的
+	// ON 子句与自引用 REFERENCES 一并改写），只含勾选了要连带的索引/触发器。
+	// 预览展示的就是将要执行的，与引擎 Apply 出自同一份改写逻辑。
+	TargetCreateDDL   string   `json:"targetCreateDdl,omitempty"`
+	TargetIndexDDLs   []string `json:"targetIndexDdls,omitempty"`
+	TargetTriggerDDLs []string `json:"targetTriggerDdls,omitempty"`
 }
 
 // TransferResult 传输执行结果。

@@ -1,5 +1,5 @@
 // Package appdata 管理应用配置目录中的 JSON 持久化数据
-// （设置、最近打开记录），位于用户 AppData 目录（文档 4.2）。
+// （设置、最近打开记录、工作现场），位于用户 AppData 目录（文档 4.2）。
 package appdata
 
 import (
@@ -17,6 +17,7 @@ const (
 	appDirName     = "RedSQLite"
 	settingsFile   = "settings.json"
 	recentFile     = "recent.json"
+	sessionFile    = "session.json"
 	maxRecentItems = 10
 )
 
@@ -109,6 +110,7 @@ func mergeSettings(s domain.Settings) domain.Settings {
 	}
 	d.EnableWAL = s.EnableWAL
 	d.ExportRawCSV = s.ExportRawCSV
+	d.DisableSessionRestore = s.DisableSessionRestore
 	d.Theme = domain.ValidTheme(s.Theme)
 	return d
 }
@@ -225,6 +227,32 @@ func (s *Store) ClearRecent() {
 	s.loadLocked()
 	s.recent = nil
 	s.persistRecent([]domain.RecentEntry{})
+}
+
+// LoadSession 读取上次的工作现场（体验优化 10）。每次都从磁盘读：它只在启动时读一次，
+// 之后由前端反复覆盖，不在内存里留副本。没有记录或文件损坏时返回零值
+// （损坏文件的隔离方式与其他配置相同）。
+func (s *Store) LoadSession() domain.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sess domain.Session
+	if !readConfig(filepath.Join(s.dir, sessionFile), &sess) {
+		return domain.Session{}
+	}
+	return sess
+}
+
+// SaveSession 原子写入工作现场。
+func (s *Store) SaveSession(sess domain.Session) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureDir(); err != nil {
+		return fmt.Errorf("创建配置目录失败: %w", err)
+	}
+	if err := writeJSON(filepath.Join(s.dir, sessionFile), sess); err != nil {
+		return fmt.Errorf("保存会话失败: %w", err)
+	}
+	return nil
 }
 
 // persistRecent 把最近列表落盘；失败只记日志（最近列表非关键数据，

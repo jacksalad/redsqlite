@@ -35,7 +35,7 @@ func newSlowDataFixture(t *testing.T) (*DataService, string) {
 			t.Fatalf("造数据失败: %v", err)
 		}
 	}
-	return NewDataService(store), info.ConnID
+	return NewDataService(store, testTasks()), info.ConnID
 }
 
 // outcome 异步请求的结果与结束时刻。

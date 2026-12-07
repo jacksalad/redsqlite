@@ -22,7 +22,7 @@
 ## !define INFO_PROJECTNAME    "my-project" # Default "RedSQLite"
 ## !define INFO_COMPANYNAME    "My Company" # Default "My Company"
 ## !define INFO_PRODUCTNAME    "My Product Name" # Default "My Product"
-## !define INFO_PRODUCTVERSION "1.1.0"     # Default "0.1.0"
+## !define INFO_PRODUCTVERSION "1.2.0"     # Default "0.1.0"
 ## !define INFO_COPYRIGHT      "(c) Now, My Company" # Default "© 2026, My Company"
 ###
 ## !define PRODUCT_EXECUTABLE  "Application.exe"      # Default "${INFO_PROJECTNAME}.exe"
@@ -37,8 +37,13 @@
 # 改版本号时与 Taskfile.yml 的 APP_VERSION、build/windows/info.json 保持一致。
 !define INFO_COMPANYNAME    "RedJACK"
 !define INFO_PRODUCTNAME    "RedSQLite"
-!define INFO_PRODUCTVERSION "1.1.0"
+!define INFO_PRODUCTVERSION "1.2.0"
 !define INFO_COPYRIGHT      "© 2026 RedJACK"
+
+# wails_tools.nsh 里的提示文案默认是英文，这里换成中文（宏内是 !ifndef，先定义的生效）
+!define WAILS_WIN10_REQUIRED "本产品仅支持 Windows 10（Server 2016）及更高版本。"
+!define WAILS_ARCHITECTURE_NOT_SUPPORTED "本产品无法安装在当前的 Windows 架构上。支持：${ARCH}"
+!define WAILS_INSTALL_WEBVIEW_DETAILPRINT "正在安装：WebView2 运行时"
 
 !include "wails_tools.nsh"
 
@@ -72,7 +77,48 @@ ManifestDPIAware true
 
 !insertmacro MUI_UNPAGE_INSTFILES # Uninstalling page
 
-!insertmacro MUI_LANGUAGE "English" # Set the Language of the installer
+# 按系统显示语言自动选择；都不匹配时用第一种。产品界面本身是中文，所以中文排在前面。
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+# .db / .sqlite / .sqlite3 / .db3 文件关联：注册一个 ProgID 并加进"打开方式"列表。
+# 只写 OpenWithProgIds，不改这些扩展名的默认打开方式（不抢别的软件已经设好的默认程序）；
+# 用户在"打开方式"里选一次"始终使用"即可设为默认。卸载时只清自己写的内容。
+!define RS_FILECLASS "RedSQLite.Database"
+
+!macro rs.associateExt EXT
+    WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}\OpenWithProgIds" "${RS_FILECLASS}" ""
+!macroend
+
+!macro rs.unassociateExt EXT
+    DeleteRegValue SHELL_CONTEXT "Software\Classes\.${EXT}\OpenWithProgIds" "${RS_FILECLASS}"
+    # 这个键只为我们而建：没有别的"打开方式"项了就一并删掉
+    DeleteRegKey /ifempty SHELL_CONTEXT "Software\Classes\.${EXT}\OpenWithProgIds"
+!macroend
+
+!macro rs.registerFileClass
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}" "" "SQLite 数据库"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}" "FriendlyAppName" "${INFO_PRODUCTNAME}"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}\DefaultIcon" "" "$INSTDIR\${PRODUCT_EXECUTABLE},0"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}\shell" "" "open"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}\shell\open" "" "用 ${INFO_PRODUCTNAME} 打开"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}\shell\open\command" "" `$\"$INSTDIR\${PRODUCT_EXECUTABLE}$\" $\"%1$\"`
+    !insertmacro rs.associateExt "db"
+    !insertmacro rs.associateExt "sqlite"
+    !insertmacro rs.associateExt "sqlite3"
+    !insertmacro rs.associateExt "db3"
+    # 让资源管理器立刻刷新"打开方式"列表与图标（SHCNE_ASSOCCHANGED）
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+!macroend
+
+!macro rs.unregisterFileClass
+    !insertmacro rs.unassociateExt "db"
+    !insertmacro rs.unassociateExt "sqlite"
+    !insertmacro rs.unassociateExt "sqlite3"
+    !insertmacro rs.unassociateExt "db3"
+    DeleteRegKey SHELL_CONTEXT "Software\Classes\${RS_FILECLASS}"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+!macroend
 
 ## The following two statements can be used to sign the installer and the uninstaller. The path to the binaries are provided in %1
 #!uninstfinalize 'signtool --file "%1"'
@@ -105,6 +151,8 @@ Section
 
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
+
+    !insertmacro rs.registerFileClass
     
     !insertmacro wails.writeUninstaller
 SectionEnd
@@ -121,6 +169,8 @@ Section "uninstall"
 
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols
+
+    !insertmacro rs.unregisterFileClass
 
     !insertmacro wails.deleteUninstaller
 SectionEnd

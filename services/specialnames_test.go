@@ -177,7 +177,7 @@ func TestSpecialNamesExportImportView(t *testing.T) {
 
 	// 导出整表
 	out := filepath.Join(t.TempDir(), "special.csv")
-	res, err := NewExportService(svc.store, newTestAppData(t)).ExportTable(conn, "t+x（1）", "csv", out)
+	res, err := NewExportService(svc.store, newTestAppData(t), testTasks()).ExportTable(conn, "t+x（1）", "csv", out)
 	if err != nil || res.Rows != 1 {
 		t.Fatalf("导出失败: %+v err=%v", res, err)
 	}
@@ -192,7 +192,7 @@ func TestSpecialNamesExportImportView(t *testing.T) {
 			}
 			i++
 			return rows[i-1], nil
-		})
+		}, nil)
 	if err != nil || imp.Inserted != 2 {
 		t.Fatalf("导入失败: %+v err=%v", imp, err)
 	}

@@ -45,7 +45,14 @@ type Options struct {
 	// 纯数字（+86…、-12.5）不是公式，原样写出；BLOB 的 Base64 不含公式所需的字符，不转义。
 	// 导出文件要交给其他程序原样消费时可以关闭。
 	EscapeFormulas bool
+
+	// OnProgress 导出进度回调：每写出 progressEvery 行带上已写出行数调用一次（可为 nil）。
+	// 总行数事先未知，调用方据此展示"已导出 N 行"。
+	OnProgress func(rows int64)
 }
+
+// progressEvery 进度回调的间隔行数。
+const progressEvery = 256
 
 // Format 支持的导出格式。
 const (
@@ -114,7 +121,7 @@ func ExportWithOptions(ctx context.Context, q Querier, sqlText, format, path str
 		if err := tmp.Close(); err != nil {
 			return Result{}, fmt.Errorf("创建导出临时文件失败: %w", err)
 		}
-		result, err = writeXLSX(rows, columns, tmpName)
+		result, err = writeXLSX(rows, columns, tmpName, opts.OnProgress)
 	} else {
 		result, err = writeStream(tmp, rows, columns, format, opts)
 		if cerr := tmp.Close(); err == nil && cerr != nil {
@@ -143,7 +150,7 @@ func writeStream(f *os.File, rows *sql.Rows, columns []string, format string, op
 	if format == FormatCSV {
 		count, err = writeCSV(writer, rows, columns, opts)
 	} else {
-		count, err = writeJSON(writer, rows, columns)
+		count, err = writeJSON(writer, rows, columns, opts.OnProgress)
 	}
 	if err != nil {
 		return Result{}, err
@@ -158,7 +165,7 @@ func writeStream(f *os.File, rows *sql.Rows, columns []string, format string, op
 }
 
 // writeXLSX 用 excelize 流式写入 XLSX：表头 + 逐行数据，保留类型。
-func writeXLSX(rows *sql.Rows, columns []string, path string) (Result, error) {
+func writeXLSX(rows *sql.Rows, columns []string, path string, onProgress func(int64)) (Result, error) {
 	f := excelize.NewFile()
 	defer f.Close()
 
@@ -207,6 +214,9 @@ func writeXLSX(rows *sql.Rows, columns []string, path string) (Result, error) {
 		}
 		count++
 		rowNum++
+		if onProgress != nil && count%progressEvery == 0 {
+			onProgress(count)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return Result{}, fmt.Errorf("读取导出数据失败: %w", err)
@@ -332,6 +342,9 @@ func writeCSV(w io.Writer, rows *sql.Rows, columns []string, opts Options) (int6
 			return count, fmt.Errorf("写入 CSV 数据失败: %w", err)
 		}
 		count++
+		if opts.OnProgress != nil && count%progressEvery == 0 {
+			opts.OnProgress(count)
+		}
 	}
 	cw.Flush()
 	if err := cw.Error(); err != nil {
@@ -343,7 +356,7 @@ func writeCSV(w io.Writer, rows *sql.Rows, columns []string, opts Options) (int6
 	return count, nil
 }
 
-func writeJSON(w io.Writer, rows *sql.Rows, columns []string) (int64, error) {
+func writeJSON(w io.Writer, rows *sql.Rows, columns []string, onProgress func(int64)) (int64, error) {
 	if _, err := w.Write([]byte("[\n")); err != nil {
 		return 0, err
 	}
@@ -386,6 +399,9 @@ func writeJSON(w io.Writer, rows *sql.Rows, columns []string) (int64, error) {
 			return count, err
 		}
 		count++
+		if onProgress != nil && count%progressEvery == 0 {
+			onProgress(count)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return count, fmt.Errorf("读取导出数据失败: %w", err)

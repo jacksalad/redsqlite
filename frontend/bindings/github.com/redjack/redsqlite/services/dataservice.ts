@@ -26,6 +26,7 @@ import * as domain$0 from "../domain/models.js";
  * CountTableRows 异步统计行数（V1.1：翻页不再阻塞在 COUNT(*) 上）。
  * 可同时带快速文本过滤与结构化筛选（V3.0）。
  * 每个连接同时只保留最新一次统计：新的统计开始前先中断该连接上进行中的旧统计。
+ * 统计也登记到 taskreg（体验优化 2）：带筛选的大表统计是全表扫描，可以从全局任务界面中止。
  */
 export function CountTableRows(connID: string, table: string, filter: string, conditions: domain$0.FilterCondition[] | null): $CancellablePromise<number> {
     return $Call.ByID(2881368880, connID, table, filter, conditions);
@@ -52,6 +53,13 @@ export function DuplicateRows(connID: string, table: string, keys: ({ [_ in stri
  */
 export function GetCellBlob(connID: string, table: string, key: { [_ in string]?: any } | null, column: string): $CancellablePromise<domain$0.BinaryContent> {
     return $Call.ByID(32393327, connID, table, key, column);
+}
+
+/**
+ * GetCellText 读取单元格的完整文本（体验优化 7：列表里的长文本只有预览），按 UTF-8 字节 Base64 返回。
+ */
+export function GetCellText(connID: string, table: string, key: { [_ in string]?: any } | null, column: string): $CancellablePromise<domain$0.BinaryContent> {
+    return $Call.ByID(603349883, connID, table, key, column);
 }
 
 /**

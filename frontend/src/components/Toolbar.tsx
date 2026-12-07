@@ -4,6 +4,7 @@ import {
   FolderOpen,
   XCircle,
   RefreshCw,
+  FilePlus,
   FilePlus2,
   Upload,
   Settings as SettingsIcon,
@@ -13,17 +14,19 @@ import { useActiveConn, useConnectionsStore } from "../stores/connectionsStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useUiStore } from "../stores/uiStore";
 import { toastError, toastSuccess } from "../stores/toastStore";
+import { useCreateDatabase } from "../utils/useCreateDatabase";
 
 /** 顶部工具栏（文档 5.2）。V2.1：作用于当前激活的数据库连接。 */
 export function Toolbar() {
   const active = useActiveConn();
   const opening = useConnectionsStore((s) => s.opening);
   const open = useConnectionsStore((s) => s.open);
-  const close = useConnectionsStore((s) => s.close);
+  const requestClose = useConnectionsStore((s) => s.requestClose);
   const refreshSchema = useConnectionsStore((s) => s.refreshSchema);
   const newSqlTab = useTabsStore((s) => s.newSqlTab);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setImportOpen = useUiStore((s) => s.setImportOpen);
+  const newDb = useCreateDatabase();
 
   const info = active?.info ?? null;
 
@@ -54,8 +57,17 @@ export function Toolbar() {
         </button>
         <button
           className="btn"
+          disabled={opening || newDb.busy}
+          onClick={() => void newDb.start()}
+          title="新建一个空的 SQLite 数据库文件并打开"
+        >
+          <FilePlus size={14} /> 新建数据库
+        </button>
+        {newDb.dialog}
+        <button
+          className="btn"
           disabled={!active}
-          onClick={() => active && void close(active.id)}
+          onClick={() => active && requestClose(active.id)}
           title="关闭当前数据库连接"
         >
           <XCircle size={14} /> 关闭

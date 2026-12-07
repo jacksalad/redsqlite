@@ -88,6 +88,31 @@ func Sanitize(name string) string {
 	return Clip(b.String(), MaxIdent)
 }
 
+// Suggest 把任意来源的名字（CSV 表头等）改写成适合作为新建名字的形式：
+// 与 Sanitize 一样只保留白名单字符，但连续的被替换字符折成一个 _，且只去掉因替换
+// 而产生的首尾 _（"金额(元)" → "金额_元"，"_id" 原样保留），最后按 MaxIdent 截断。
+// 结果不保证非空与唯一，由调用方兜底（见 tabular.DedupeColumns）。
+func Suggest(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	pending := false // 有一段被替换的字符还没写出 _
+	edge := true     // 还在开头：开头的被替换字符不产生 _
+	for _, r := range name {
+		if isAllowedRune(r) {
+			if pending && !edge {
+				b.WriteByte('_')
+			}
+			pending = false
+			edge = false
+			b.WriteRune(r)
+			continue
+		}
+		pending = true
+	}
+	// 结尾的被替换字符同样不产生 _
+	return Clip(b.String(), MaxIdent)
+}
+
 // MaxIdent 派生名字的字节上限（不超过 schemadsl 的名称长度限制）。
 const MaxIdent = 128
 

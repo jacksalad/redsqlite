@@ -3,6 +3,15 @@ package domain
 // TableInfo 数据库对象的基本信息。
 type TableInfo struct {
 	Name string `json:"name"`
+	// Kind 表的类别（PRAGMA table_list 的 type）：virtual = 虚拟表，shadow = 虚拟表的影子表，
+	// 普通表为空。对象树据此把影子表折叠成只读，结构操作据此阻断（体验优化 5）。
+	Kind string `json:"kind,omitempty"`
+}
+
+// ColumnMatch 按列名搜索的一个命中：哪个表/视图的哪一列（体验优化 5）。
+type ColumnMatch struct {
+	Table  string `json:"table"`
+	Column string `json:"column"`
 }
 
 // ViewInfo 视图信息。

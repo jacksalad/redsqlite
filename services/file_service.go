@@ -43,7 +43,7 @@ func (s *FileService) PickBlobOpenPath() (string, error) {
 	return path, nil
 }
 
-// PickBlobSavePath 弹出保存对话框。defaultName 建议带扩展名；
+// PickBlobSavePath 弹出保存对话框（BLOB 另存为 / 单元格文本另存为共用）。defaultName 建议带扩展名；
 // 用户取消时返回空字符串。
 func (s *FileService) PickBlobSavePath(defaultName string) (string, error) {
 	app := applicationGet()
@@ -51,7 +51,7 @@ func (s *FileService) PickBlobSavePath(defaultName string) (string, error) {
 		return "", errApplicationNotReady
 	}
 	path, err := app.Dialog.SaveFile().
-		SetMessage("保存 BLOB 数据").
+		SetMessage("保存单元格内容").
 		SetFilename(defaultName).
 		AddFilter("所有文件", "*.*").
 		CanCreateDirectories(true).
@@ -86,7 +86,8 @@ func (s *FileService) ReadFileBase64(path string) (domain.BinaryContent, error) 
 }
 
 // WriteFileBase64 把 Base64 内容解码写入文件（供「另存为」）。
-// 目标已存在时直接覆盖（保存对话框已由用户确认）。
+// 目标已存在时覆盖（保存对话框已由用户确认）；与导出一致走临时文件 + 改名（不变量 16）：
+// 写到一半失败时原有文件保持原样，不留半截文件。
 func (s *FileService) WriteFileBase64(path string, b64 string) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("缺少保存路径")
@@ -95,14 +96,43 @@ func (s *FileService) WriteFileBase64(path string, b64 string) error {
 	if err != nil {
 		return fmt.Errorf("解码数据失败: %w", err)
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	if err := writeFileAtomic(path, data); err != nil {
+		return err
+	}
+	slog.Info("已写入文件", "path", path, "size", len(data))
+	return nil
+}
+
+// writeFileAtomic 先写同目录的临时文件，写完再改名覆盖目标。
+// 目标正被别的程序打开（没有允许删除共享）时改名会失败，这时原文件保持原样。
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("创建保存目录失败: %w", err)
 		}
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".redsqlite-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		// 改名成功后临时文件就不存在了；否则把半截的临时文件清掉
+		if tmpName != "" {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
 		return fmt.Errorf("写入文件失败: %w", err)
 	}
-	slog.Info("已写入文件", "path", path, "size", len(data))
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("无法写入 %s（文件可能正被其他程序打开）: %w", filepath.Base(path), err)
+	}
+	tmpName = ""
 	return nil
 }

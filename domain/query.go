@@ -10,6 +10,9 @@ type QueryResult struct {
 	ElapsedMs    int64    `json:"elapsedMs"`
 	IsQuery      bool     `json:"isQuery"`
 	Truncated    bool     `json:"truncated"`
+	// 执行之后连接是否停在 SQL 页手动开启的事务里（BEGIN 之后还没 COMMIT / ROLLBACK）。
+	// 事务开着时界面要给出提示：之后的修改都归这个事务，别的程序也写不了这个库。
+	InTransaction bool `json:"inTransaction"`
 }
 
 // StatementPreview 单条语句的预检信息（多语句确认对话框数据源，V1.2）。
@@ -18,6 +21,14 @@ type StatementPreview struct {
 	Kind      string `json:"kind"` // "query" | "exec"
 	Dangerous bool   `json:"dangerous"`
 	Reason    string `json:"reason"`
+}
+
+// SqlSpan 语句在 SQL 原文中的位置，供前端"执行光标所在语句"与把报错位置映射回编辑器。
+// 偏移是 UTF-16 code unit 下标（与 JS 字符串下标一致）：Start 是语句的第一个有效字符，
+// End 在结束分号之后（最后一条没有分号时是文本末尾）。
+type SqlSpan struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
 }
 
 // BatchItem 多语句执行中单条语句的结果。

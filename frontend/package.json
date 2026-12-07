@@ -1,7 +1,9 @@
 {
-  "name": "react-ts-latest",
+  "name": "redsqlite-frontend",
   "private": true,
   "version": "0.0.0",
+  "description": "RedSQLite 前端（Wails v3 + React 19 + TypeScript）；版本号以仓库根目录 Taskfile.yml 的 APP_VERSION 为准",
+  "author": "RedJACK",
   "type": "module",
   "scripts": {
     "dev": "vite",

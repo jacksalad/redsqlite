@@ -45,7 +45,7 @@ func newTransferFixture(t *testing.T) (*TransferService, string, string, *sql.DB
 	`)
 	tgtConn, tgtDB := open("tgt.db", "")
 	t.Cleanup(func() { _ = store.Close() })
-	return NewTransferService(store), srcConn, tgtConn, srcDB, tgtDB, store
+	return NewTransferService(store, testTasks()), srcConn, tgtConn, srcDB, tgtDB, store
 }
 
 func TestTransferStructureAndData(t *testing.T) {
@@ -454,5 +454,43 @@ func TestTransferRenamesTableWithTriggers(t *testing.T) {
 	tgtDB.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&logCount)
 	if logCount != 1 {
 		t.Fatalf("触发器未挂到新表上: logs 行数 %d", logCount)
+	}
+}
+
+// 体验优化 8：预览展示的是目标侧将执行的语句（表名已改写），而不只是源表原文——
+// 改名传输时 REFERENCES / ON 子句都会变，用户应该提前看到。
+func TestTransferPreviewShowsTargetDDL(t *testing.T) {
+	svc, srcConn, tgtConn, _, _, _ := newTransferFixture(t)
+	req := domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "users",
+		TargetConnID: tgtConn, TargetTable: "members",
+		IncludeData: true, IncludeIndexes: true, IncludeTriggers: true,
+	}
+	p, err := svc.PreviewTransfer(req)
+	if err != nil || p.Blocked != "" {
+		t.Fatalf("预检失败: blocked=%q err=%v", p.Blocked, err)
+	}
+	if !strings.Contains(p.TargetCreateDDL, `CREATE TABLE "members"`) || strings.Contains(p.TargetCreateDDL, "users") {
+		t.Errorf("目标建表语句应改成新表名，得到:\n%s", p.TargetCreateDDL)
+	}
+	if len(p.TargetIndexDDLs) != 1 || !strings.Contains(p.TargetIndexDDLs[0], `ON "members"(`) {
+		t.Errorf("目标索引语句应指向新表名，得到 %v", p.TargetIndexDDLs)
+	}
+	if len(p.TargetTriggerDDLs) != 1 || !strings.Contains(p.TargetTriggerDDLs[0], `ON "members" BEGIN`) {
+		t.Errorf("目标触发器语句应指向新表名，得到 %v", p.TargetTriggerDDLs)
+	}
+
+	// 没勾选连带的对象不出现在目标语句里
+	req.IncludeTriggers = false
+	if p, err = svc.PreviewTransfer(req); err != nil || len(p.TargetTriggerDDLs) != 0 || len(p.TargetIndexDDLs) != 1 {
+		t.Errorf("取消连带触发器后目标语句里不应有触发器: %+v err=%v", p, err)
+	}
+
+	// 同名传输：目标语句与源原文一致（表名统一写成带引号的形式，这正是将要执行的语句）
+	req.TargetTable = "users"
+	req.IncludeTriggers = true
+	if p, err = svc.PreviewTransfer(req); err != nil || p.TargetCreateDDL != `CREATE TABLE "users" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, score REAL, avatar BLOB)` ||
+		len(p.TargetIndexDDLs) != 1 || p.TargetIndexDDLs[0] != p.IndexDDLs[0] || len(p.TargetTriggerDDLs) != 1 || p.TargetTriggerDDLs[0] != p.TriggerDDLs[0] {
+		t.Errorf("同名传输时目标语句应与源原文一致: %+v err=%v", p, err)
 	}
 }

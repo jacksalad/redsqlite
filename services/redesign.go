@@ -1,6 +1,8 @@
 package services
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -34,6 +36,7 @@ func (s *SchemaService) PreviewTableRedesign(connID string, rd domain.TableRedes
 // ApplyTableRedesign 执行表重建（重新校验后执行）。数据拷贝按 rowid
 // 分块（V3.0），块间通过 RedesignProgressEvent 事件回报进度；
 // WITHOUT ROWID 表无法分块，仅发一次总进度。任一步失败整体回滚。
+// 重建同时登记到 taskreg（体验优化 2）：全局任务界面能看到进度并中止，中止即回滚。
 func (s *SchemaService) ApplyTableRedesign(connID string, rd domain.TableRedesign) error {
 	b := s.bind(connID)
 	preview, plan, err := b.buildRedesign(rd)
@@ -55,10 +58,12 @@ func (s *SchemaService) ApplyTableRedesign(connID string, rd domain.TableRedesig
 		}
 	}()
 
-	ctx, err := b.store.Context(connID)
+	base, err := b.store.Context(connID)
 	if err != nil {
 		return err
 	}
+	task, ctx := s.tasks.Start("redesign", connID, "重新设计表 "+rd.Table, base)
+	defer task.Done()
 
 	total := int64(0)
 	if plan.Copy != nil {
@@ -67,6 +72,7 @@ func (s *SchemaService) ApplyTableRedesign(connID string, rd domain.TableRedesig
 	lastProgress := int64(0)
 	chunk := redesignChunkSize(total)
 	emit := func(phase string, copied int64) {
+		task.SetProgress(copied, total, phase)
 		app := application.Get()
 		if app == nil {
 			return // 单元测试环境无应用实例
@@ -80,6 +86,10 @@ func (s *SchemaService) ApplyTableRedesign(connID string, rd domain.TableRedesig
 		lastProgress = copied
 		emit("copy", copied)
 	}); err != nil {
+		if errors.Is(err, context.Canceled) {
+			slog.Info("表重建已取消并回滚", "connID", connID, "table", rd.Table)
+			return fmt.Errorf("表重建已取消，表结构未改动")
+		}
 		slog.Error("表重建失败", "connID", connID, "table", rd.Table, "err", err)
 		return err
 	}
@@ -376,9 +386,20 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	for _, fk := range fks {
 		fkByID[fk.ID] = append(fkByID[fk.ID], fk)
 	}
+	// 声明删除的现有外键（体验优化 8）：编号来自 foreign_key_list，表结构变了可能对不上，先核对
+	for _, id := range rd.DropForeignKeyIDs {
+		if len(fkByID[id]) == 0 {
+			return blocked(fmt.Sprintf("要删除的外键（编号 %d）不存在，请刷新结构后重试", id))
+		}
+	}
+	var removedFKs []string
 	for id := 0; id <= maxFKID(fkByID); id++ {
 		group := fkByID[id]
 		if len(group) == 0 {
+			continue
+		}
+		if slices.Contains(rd.DropForeignKeyIDs, id) {
+			removedFKs = append(removedFKs, describeForeignKey(group))
 			continue
 		}
 		onDelete := group[0].OnDelete
@@ -593,7 +614,12 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	// 否则 a COLLATE NOCASE 的索引重建后不再命中大小写不敏感比较
 	tableRenamed := finalTable != rd.Table
 	var warnings []string
+	var rebuiltIndexes []domain.RedesignObject
 	usedNames := map[string]bool{finalTable: true}
+	addIndex := func(name, sqlText, note string) {
+		statements = append(statements, sqlText)
+		rebuiltIndexes = append(rebuiltIndexes, domain.RedesignObject{Name: name, SQL: sqlText, Note: note})
+	}
 	for _, idx := range indexes {
 		if idx.Origin == "pk" {
 			// rowid 表的非 INTEGER 主键由 PRIMARY KEY 子句隐式建索引（WITHOUT ROWID 没有独立索引）。
@@ -611,11 +637,12 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 						"索引 %q 是部分索引/表达式索引，且本次涉及列改名或删除，无法自动重建（请先删除该索引或去掉相关改动）", idx.Name))
 				}
 				statements = append(statements, idx.SQL) // 原文重建
+				rebuiltIndexes = append(rebuiltIndexes, domain.RedesignObject{Name: idx.Name, SQL: idx.SQL})
 				continue
 			}
 			// 普通索引：列与表都没改名时同样按原文重建，否则重生成（支持改名）
 			if !anyColumnChange && !tableRenamed {
-				statements = append(statements, idx.SQL)
+				addIndex(idx.Name, idx.SQL, "")
 				continue
 			}
 			colList, ok := indexColumnList(idx, renamed, finalNames)
@@ -627,8 +654,9 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 			if idx.Unique {
 				unique = "UNIQUE "
 			}
-			statements = append(statements, fmt.Sprintf("CREATE %sINDEX %s ON %s (%s)",
-				unique, identifier.Quote(idx.Name), finalQ, colList))
+			addIndex(idx.Name, fmt.Sprintf("CREATE %sINDEX %s ON %s (%s)",
+				unique, identifier.Quote(idx.Name), finalQ, colList),
+				"表或列改名，按新名字重新生成")
 			continue
 		}
 		if idx.Origin == "u" {
@@ -656,13 +684,15 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 				name = fmt.Sprintf("%s_%d", uniqueIndexName(finalTable, mappedCols), i)
 			}
 			usedNames[name] = true
-			statements = append(statements, fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)",
-				identifier.Quote(name), finalQ, colList))
+			addIndex(name, fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)",
+				identifier.Quote(name), finalQ, colList),
+				fmt.Sprintf("由 UNIQUE 约束重建为唯一索引（原约束索引名为 %s）", idx.Name))
 			warnings = append(warnings, fmt.Sprintf("唯一约束将重建为唯一索引 %s", name))
 		}
 	}
 
 	// ---------- 重建触发器（本表 + 引用本表的） ----------
+	var rebuiltTriggers []domain.RedesignObject
 	for _, tr := range append(append([]domain.TriggerInfo{}, triggers...), refTriggers...) {
 		if !droppedTriggerNames[tr.Name] {
 			continue
@@ -679,6 +709,11 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		}
 		if strings.TrimSpace(tr.SQL) != "" {
 			statements = append(statements, tr.SQL)
+			note := ""
+			if tr.Table != rd.Table {
+				note = "定义在表 " + tr.Table + " 上（引用了本表，重建期间必须一并先删后建）"
+			}
+			rebuiltTriggers = append(rebuiltTriggers, domain.RedesignObject{Name: tr.Name, SQL: tr.SQL, Note: note})
 		}
 	}
 
@@ -719,7 +754,41 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 			"将分块复制约 %d 行数据并实时回报进度（期间数据库保持一致）", plan.Copy.Total))
 	}
 
-	return domain.RedesignPreview{SQL: statements, Warnings: warnings}, plan, nil
+	return domain.RedesignPreview{
+		SQL: statements, Warnings: warnings,
+		Indexes: rebuiltIndexes, Triggers: rebuiltTriggers, RemovedForeignKeys: removedFKs,
+	}, plan, nil
+}
+
+// describeForeignKey 把一组（同一个 id 的）外键列写成一行可读的定义，用于预览里说明被删除的外键。
+func describeForeignKey(group []domain.ForeignKeyInfo) string {
+	sorted := append([]domain.ForeignKeyInfo(nil), group...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Seq < sorted[j].Seq })
+	cols := make([]string, 0, len(sorted))
+	refCols := make([]string, 0, len(sorted))
+	for _, fk := range sorted {
+		cols = append(cols, fk.Column)
+		refCols = append(refCols, fk.RefColumn)
+	}
+	text := fmt.Sprintf("(%s) REFERENCES %s", strings.Join(cols, ", "), sorted[0].RefTable)
+	explicit := true
+	for _, rc := range refCols {
+		if rc == "" {
+			explicit = false
+			break
+		}
+	}
+	if explicit {
+		text += fmt.Sprintf("(%s)", strings.Join(refCols, ", "))
+	} else {
+		text += "（主键）"
+	}
+	for _, act := range [][2]string{{"ON DELETE", sorted[0].OnDelete}, {"ON UPDATE", sorted[0].OnUpdate}} {
+		if act[1] != "" && !strings.EqualFold(act[1], "NO ACTION") {
+			text += " " + act[0] + " " + act[1]
+		}
+	}
+	return text
 }
 
 // repositoryContainsWord 判断大写 DDL 中是否出现指定大写词（词边界匹配）。

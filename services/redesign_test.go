@@ -40,7 +40,7 @@ func newRedesignStore(t *testing.T) (*SchemaService, string) {
 	if _, err := db.Exec(schema); err != nil {
 		t.Fatalf("初始化测试库失败: %v", err)
 	}
-	return NewSchemaService(store), conn
+	return NewSchemaService(store, testTasks()), conn
 }
 
 func TestRedesignBasicTransform(t *testing.T) {

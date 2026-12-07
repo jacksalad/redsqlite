@@ -24,7 +24,7 @@ export function PickBlobOpenPath(): $CancellablePromise<string> {
 }
 
 /**
- * PickBlobSavePath 弹出保存对话框。defaultName 建议带扩展名；
+ * PickBlobSavePath 弹出保存对话框（BLOB 另存为 / 单元格文本另存为共用）。defaultName 建议带扩展名；
  * 用户取消时返回空字符串。
  */
 export function PickBlobSavePath(defaultName: string): $CancellablePromise<string> {
@@ -40,7 +40,8 @@ export function ReadFileBase64(path: string): $CancellablePromise<domain$0.Binar
 
 /**
  * WriteFileBase64 把 Base64 内容解码写入文件（供「另存为」）。
- * 目标已存在时直接覆盖（保存对话框已由用户确认）。
+ * 目标已存在时覆盖（保存对话框已由用户确认）；与导出一致走临时文件 + 改名（不变量 16）：
+ * 写到一半失败时原有文件保持原样，不留半截文件。
  */
 export function WriteFileBase64(path: string, b64: string): $CancellablePromise<void> {
     return $Call.ByID(32164876, path, b64);

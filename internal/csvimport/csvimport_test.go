@@ -39,7 +39,7 @@ func openDB(t *testing.T) *sql.DB {
 func TestParse(t *testing.T) {
 	path := writeCSV(t, "\uFEFFid,name,score\n1,张三,90.5\n2,\"李,四\",80\n3,王五,\n")
 
-	p, err := Parse(path, true)
+	p, err := Parse(path, true, Options{})
 	if err != nil {
 		t.Fatalf("Parse 失败: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestParse(t *testing.T) {
 	}
 
 	// 无表头模式
-	p, err = Parse(path, false)
+	p, err = Parse(path, false, Options{})
 	if err != nil {
 		t.Fatalf("Parse(hasHeader=false) 失败: %v", err)
 	}
@@ -66,19 +66,19 @@ func TestParse(t *testing.T) {
 	}
 
 	// 分号分隔
-	p, err = Parse(writeCSV(t, "a;b;c\n1;2;3\n"), true)
+	p, err = Parse(writeCSV(t, "a;b;c\n1;2;3\n"), true, Options{})
 	if err != nil || p.Delim != ";" || len(p.Rows) != 1 {
 		t.Errorf("分号分隔解析错误: %+v err=%v", p, err)
 	}
 
 	// 制表符分隔
-	p, err = Parse(writeCSV(t, "a\tb\n1\t2\n"), true)
+	p, err = Parse(writeCSV(t, "a\tb\n1\t2\n"), true, Options{})
 	if err != nil || p.Delim != "\t" {
 		t.Errorf("制表符解析错误: %+v err=%v", p, err)
 	}
 
 	// 空文件
-	if _, err := Parse(writeCSV(t, ""), true); err == nil {
+	if _, err := Parse(writeCSV(t, ""), true, Options{}); err == nil {
 		t.Error("空文件应报错")
 	}
 }
@@ -86,14 +86,14 @@ func TestParse(t *testing.T) {
 func TestParseTruncated(t *testing.T) {
 	var content string
 	content += "n\n"
-	for i := 0; i < previewRows+5; i++ {
+	for i := 0; i < tabular.PreviewRows+5; i++ {
 		content += "1\n"
 	}
-	p, err := Parse(writeCSV(t, content), true)
+	p, err := Parse(writeCSV(t, content), true, Options{})
 	if err != nil {
 		t.Fatalf("Parse 失败: %v", err)
 	}
-	if len(p.Rows) != previewRows || !p.Truncated {
+	if len(p.Rows) != tabular.PreviewRows || !p.Truncated {
 		t.Errorf("预览截断标记错误: rows=%d truncated=%v", len(p.Rows), p.Truncated)
 	}
 }
@@ -108,7 +108,7 @@ func TestImport(t *testing.T) {
 		Path: path, Table: "users", HasHeader: true,
 		Mapping:     []string{"id", "name", "score"},
 		EmptyAsNull: true,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("Import 失败: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestImport(t *testing.T) {
 	res, err = Import(ctx, db, tabular.ImportRequest{
 		Path: path2, Table: "users", HasHeader: true,
 		Mapping: []string{"", "name"}, // 只导入 name
-	})
+	}, nil)
 	if err != nil || res.Inserted != 1 {
 		t.Fatalf("列映射导入失败: %+v %v", res, err)
 	}
@@ -146,7 +146,7 @@ func TestImport(t *testing.T) {
 	_, err = Import(ctx, db, tabular.ImportRequest{
 		Path: writeCSV(t, "id,name\n1,重复主键\n99,会被回滚\n"), Table: "users", HasHeader: true,
 		Mapping: []string{"id", "name"},
-	})
+	}, nil)
 	if err == nil {
 		t.Error("主键冲突应报错")
 	}
@@ -155,15 +155,15 @@ func TestImport(t *testing.T) {
 	}
 
 	// 非法表名
-	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: `bad"name`, HasHeader: true, Mapping: []string{"id"}}); err == nil {
+	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: `bad"name`, HasHeader: true, Mapping: []string{"id"}}, nil); err == nil {
 		t.Error("非法表名应报错")
 	}
 	// 空映射
-	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: "users", HasHeader: true, Mapping: []string{"", ""}}); err == nil {
+	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: "users", HasHeader: true, Mapping: []string{"", ""}}, nil); err == nil {
 		t.Error("空映射应报错")
 	}
 	// 目标列不存在
-	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: "users", HasHeader: true, Mapping: []string{"nope"}}); err == nil {
+	if _, err := Import(ctx, db, tabular.ImportRequest{Path: path, Table: "users", HasHeader: true, Mapping: []string{"nope"}}, nil); err == nil {
 		t.Error("目标列不存在应报错")
 	}
 }

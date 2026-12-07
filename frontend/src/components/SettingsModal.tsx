@@ -132,6 +132,20 @@ export function SettingsModal() {
           />
         </label>
 
+        <label className="settings-row">
+          <div>
+            <span>启动时恢复上次的工作现场</span>
+            <span className="muted small">
+              重新打开上次打开的数据库，并找回 SQL 页签里写了一半的语句；以只读方式打开的库仍按只读恢复
+            </span>
+          </div>
+          <input
+            type="checkbox"
+            checked={!draft.disableSessionRestore}
+            onChange={(e) => setDraft((d) => ({ ...d, disableSessionRestore: !e.target.checked }))}
+          />
+        </label>
+
         <p className="muted small settings-note">
           设置保存在用户配置目录（%APPDATA%\RedSQLite），修改失败会提示具体原因。
         </p>

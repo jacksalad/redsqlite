@@ -15,6 +15,14 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 import * as domain$0 from "../domain/models.js";
 
 /**
+ * AddOpenFiles 把要打开的数据库文件（已解析好的绝对路径）交给前端：先登记进队列，
+ * 再发事件提醒。应用还没创建时只登记不发，前端启动时会来取。
+ */
+export function AddOpenFiles(paths: string[] | null): $CancellablePromise<void> {
+    return $Call.ByID(2765787731, paths);
+}
+
+/**
  * BackupDatabase 用 VACUUM INTO 把连接的数据库在线备份到 path（V2.5）。
  * 生成紧凑的独立副本；目标文件不能已存在。只读连接同样可以备份。
  */
@@ -23,10 +31,27 @@ export function BackupDatabase(connID: string, path: string): $CancellablePromis
 }
 
 /**
- * Close 关闭指定连接。
+ * Close 关闭指定连接。先取消这个连接上的长任务（导出/导入/重建/统计/查询），再关连接。
  */
 export function Close(connID: string): $CancellablePromise<void> {
     return $Call.ByID(1978458419, connID);
+}
+
+/**
+ * CreateDatabaseFile 新建一个空的数据库文件并返回实际路径（没写扩展名时补 .db）；
+ * 建好后由前端按正常流程打开。目标文件已存在时必须显式 overwrite——覆盖会连同桌边的
+ * -wal / -shm / -journal 一起删掉，所以界面要先让用户确认。正在本应用里打开的文件一律不能覆盖。
+ */
+export function CreateDatabaseFile(path: string, overwrite: boolean): $CancellablePromise<string> {
+    return $Call.ByID(3476409750, path, overwrite);
+}
+
+/**
+ * DropFiles 处理拖放到窗口上的文件：其中的数据库文件交给前端打开，一个都不是的话提示用户。
+ * 用户拖放时看得到"松开以打开"的遮罩，拖进来的却不是数据库文件，不能没有下文。
+ */
+export function DropFiles(files: string[] | null): $CancellablePromise<void> {
+    return $Call.ByID(964127387, files);
 }
 
 /**
@@ -34,6 +59,13 @@ export function Close(connID: string): $CancellablePromise<void> {
  */
 export function GetInfo(connID: string): $CancellablePromise<domain$0.DatabaseInfo> {
     return $Call.ByID(841113571, connID);
+}
+
+/**
+ * Notice 发一句提示给用户（经 EventNotice 事件）。
+ */
+export function Notice(message: string): $CancellablePromise<void> {
+    return $Call.ByID(1617676065, message);
 }
 
 /**
@@ -59,4 +91,18 @@ export function PickBackupPath(defaultName: string): $CancellablePromise<string>
  */
 export function PickDatabaseFile(): $CancellablePromise<string> {
     return $Call.ByID(3648999635);
+}
+
+/**
+ * PickNewDatabasePath 弹出"新建数据库"的保存对话框；用户取消时返回空字符串。
+ */
+export function PickNewDatabasePath(): $CancellablePromise<string> {
+    return $Call.ByID(3836953628);
+}
+
+/**
+ * TakeOpenFiles 取走全部待打开的数据库文件并清空队列。
+ */
+export function TakeOpenFiles(): $CancellablePromise<string[] | null> {
+    return $Call.ByID(3373300969);
 }

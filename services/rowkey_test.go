@@ -31,7 +31,7 @@ func newRowKeyFixture(t *testing.T) (*DataService, string, *sql.DB) {
 		INSERT INTO nopk VALUES ('p'), ('q');`); err != nil {
 		t.Fatalf("初始化测试库失败: %v", err)
 	}
-	return NewDataService(store), info.ConnID, db
+	return NewDataService(store, testTasks()), info.ConnID, db
 }
 
 func countRows(t *testing.T, db *sql.DB, query string, args ...any) int {

@@ -43,7 +43,7 @@ export function Pagination({
       <span className="page-info">
         {total == null
           ? "行数统计中…"
-          : `共 ${total.toLocaleString()} 行${mode === "offset" ? ` · 第 ${from}-${to} 行` : ""}`}
+          : `共 ${total.toLocaleString()} 行 · 第 ${from}-${to} 行`}
       </span>
       <div className="page-controls">
         <button className="icon-btn" disabled={!hasPrev} onClick={onPrev} aria-label="上一页">

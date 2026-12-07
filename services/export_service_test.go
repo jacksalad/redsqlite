@@ -33,7 +33,7 @@ func TestExportFollowsSettings(t *testing.T) {
 		INSERT INTO inj VALUES (1, '=1+1'), (2, '+8613800000000')`); err != nil {
 		t.Fatalf("准备数据失败: %v", err)
 	}
-	svc := NewExportService(qsvc.store, qsvc.apps)
+	svc := NewExportService(qsvc.store, qsvc.apps, testTasks())
 
 	export := func(t *testing.T) [][]string {
 		t.Helper()

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   ArrowRightLeft,
   ChevronDown,
@@ -9,8 +9,10 @@ import {
   KeyRound,
   Pencil,
   Plus,
+  Search,
   Table2,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import * as api from "../api";
@@ -25,7 +27,8 @@ import { Modal } from "./Modal";
 import { useTableOpFlow } from "./TableOpFlow";
 import { TransferWizard } from "./TransferWizard";
 import { ViewDesignerModal } from "./ViewDesignerModal";
-import type { IndexInfo, TableOp, TriggerInfo, ViewOpPreview } from "../types";
+import { pendingColumnNames } from "../utils/treeColumns";
+import type { ColumnInfo, IndexInfo, TableInfo, TableOp, TriggerInfo, ViewOpPreview } from "../types";
 
 interface DdlView {
   title: string;
@@ -35,7 +38,9 @@ interface DdlView {
   onDelete?: () => Promise<void>;
 }
 
-/** 左侧数据库对象树：表/视图/索引/触发器，支持新建表与结构操作（V2.0）。 */
+/** 左侧数据库对象树：表/视图/索引/触发器，支持新建表与结构操作（V2.0）。
+ *  体验优化 5：搜索框（按名字过滤，满 2 个字符后连列名一起搜）、表/视图节点可展开看字段、
+ *  虚拟表的影子表折叠进只读分区。 */
 export function SchemaTree() {
   const conn = useActiveConn();
   const info = conn?.info ?? null;
@@ -50,13 +55,15 @@ export function SchemaTree() {
   const [sections, setSections] = useState<Record<string, boolean>>({
     tables: true,
     views: true,
+    shadows: false,
     indexes: false,
     triggers: false,
   });
   const [createOpen, setCreateOpen] = useState(false);
   const [createIndexFor, setCreateIndexFor] = useState<string | null>(null);
   const [ddlView, setDdlView] = useState<DdlView | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; table: string } | null>(null);
+  /** shadow 为真表示右键的是影子表：菜单里只有浏览类操作。 */
+  const [menu, setMenu] = useState<{ x: number; y: number; table: string; shadow?: boolean } | null>(null);
   /** 视图设计器（V3.0）：view 为空是新建，非空是编辑指定视图。 */
   const [viewDesigner, setViewDesigner] = useState<{ view?: string } | null>(null);
   const [viewMenu, setViewMenu] = useState<{ x: number; y: number; view: string } | null>(null);
@@ -64,8 +71,20 @@ export function SchemaTree() {
   const [dropViewBusy, setDropViewBusy] = useState(false);
   /** 跨连接传输向导（V3.0）：要传输的源表。 */
   const [transferTable, setTransferTable] = useState<string | null>(null);
+  /** 搜索框：按名字过滤表、视图与影子表。 */
+  const [filter, setFilter] = useState("");
+  /** 展开看字段的对象 → 是否展开。 */
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  /** 各对象的字段：展开时按需取，结构刷新后作废重取。null 表示这一轮取失败（不反复重试）。 */
+  const [columnsByTable, setColumnsByTable] = useState<Record<string, ColumnInfo[] | null>>({});
+  /** 按列名搜索的命中：对象 → 匹配的列名。 */
+  const [columnHits, setColumnHits] = useState<Record<string, string[]>>({});
+  /** 各对象最近一次字段请求的序号。结构刷新或重试会再发一次请求，在途的旧响应回来后序号对不上，据此丢弃。 */
+  const columnReq = useRef<Record<string, number>>({});
 
   const writable = !!info && !info.readOnly;
+  const query = filter.trim().toLowerCase();
+  const searching = query !== "";
 
   const flow = useTableOpFlow({
     connId,
@@ -75,6 +94,79 @@ export function SchemaTree() {
       if (op.kind === "dropTable") closeTableTabs(connId, op.table);
     },
   });
+
+  // 换库后搜索词、展开状态与列命中都不再有意义；上一个库里在途的字段请求也一并作废
+  useEffect(() => {
+    setFilter("");
+    setExpanded({});
+    setColumnHits({});
+    columnReq.current = {};
+  }, [connId]);
+
+  // 结构刷新后字段缓存作废（表可能被改过）。还展开着的对象由下面的 effect 补取一次——
+  // 之前只清不取，已展开的表会永远停在"加载字段中…"。
+  useEffect(() => {
+    setColumnsByTable({});
+  }, [schema, connId]);
+
+  const loadColumns = (name: string) => {
+    const seq = (columnReq.current[name] ?? 0) + 1;
+    columnReq.current[name] = seq;
+    api
+      .getTableColumns(connId, name)
+      .then((cols) => {
+        if (columnReq.current[name] !== seq) return; // 期间刷新过结构或又重试了一次
+        setColumnsByTable((prev) => ({ ...prev, [name]: cols }));
+      })
+      .catch((err) => {
+        if (columnReq.current[name] !== seq) return;
+        toastError(err);
+        setColumnsByTable((prev) => ({ ...prev, [name]: null }));
+      });
+  };
+
+  // 不变量：展开着的对象都有字段数据（缓存里没记录就取，取失败的记成 null）。
+  // loadColumns 只用到 connId 和 ref/setter，所以依赖里列这几项就够了
+  useEffect(() => {
+    for (const name of pendingColumnNames(expanded, columnsByTable)) loadColumns(name);
+  }, [expanded, columnsByTable, connId, schema]);
+
+  const toggleExpand = (name: string) => setExpanded((prev) => ({ ...prev, [name]: !prev[name] }));
+
+  /** 字段加载失败后重试：把失败记录抹掉，上面的 effect 会再取一次。 */
+  const retryColumns = (name: string) =>
+    setColumnsByTable((prev) => {
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+
+  // 按列名搜索：输入防抖；过期的响应（搜索词又变了、库换了）丢弃
+  useEffect(() => {
+    const text = filter.trim();
+    if (text.length < 2) {
+      setColumnHits({});
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      api
+        .searchColumns(connId, text)
+        .then((hits) => {
+          if (!alive) return;
+          const grouped: Record<string, string[]> = {};
+          for (const h of hits) (grouped[h.table] ??= []).push(h.column);
+          setColumnHits(grouped);
+        })
+        .catch(() => {
+          if (alive) setColumnHits({});
+        });
+    }, 200);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [connId, filter, schema]);
 
   if (!info || !schema) return null;
 
@@ -141,6 +233,97 @@ export function SchemaTree() {
     }
   };
 
+  const allTables = schema.tables ?? [];
+  // 影子表（FTS / R-Tree 等虚拟表的内部表）折叠进单独的只读分区
+  const regularTables = allTables.filter((t) => t.kind !== "shadow");
+  const shadows = allTables.filter((t) => t.kind === "shadow");
+  const allViews = schema.views ?? [];
+  // 搜索：名字匹配，或者（表与视图）有列名命中的对象也列出来
+  const nameMatch = (name: string) =>
+    !searching || name.toLowerCase().includes(query) || columnHits[name] !== undefined;
+  const shownTables = regularTables.filter((t) => nameMatch(t.name));
+  const shownViews = allViews.filter((v) => nameMatch(v.name));
+  const shownShadows = shadows.filter((t) => !searching || t.name.toLowerCase().includes(query));
+
+  /** 表或视图的节点：展开箭头 + 对象 + （表）结构按钮；展开后列出字段。 */
+  const objectNode = (
+    obj: TableInfo,
+    icon: "table" | "view",
+    structureTitle: string,
+    onContextMenu: (e: MouseEvent) => void,
+  ) => {
+    const open = !!expanded[obj.name];
+    const cols = columnsByTable[obj.name];
+    const hits = columnHits[obj.name];
+    return (
+      <div key={obj.name}>
+        <div className="tree-item-row has-expander" onContextMenu={onContextMenu}>
+          <button
+            className="tree-expander"
+            title={open ? "收起字段" : "展开字段"}
+            aria-expanded={open}
+            onClick={() => toggleExpand(obj.name)}
+          >
+            {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          </button>
+          <button
+            className="tree-item"
+            onClick={() => openTable(connId, obj.name)}
+            title={`浏览 ${obj.name}`}
+          >
+            {icon === "table" ? (
+              <Table2 size={13} className="tree-item-icon" />
+            ) : (
+              <Eye size={13} className="tree-item-icon dim" />
+            )}
+            <span className="tree-item-label">{obj.name}</span>
+            {obj.kind === "virtual" && <span className="tree-badge">虚拟</span>}
+          </button>
+          <button
+            className="icon-btn tree-item-action"
+            onClick={() => openStructure(connId, obj.name)}
+            title={structureTitle}
+          >
+            <Info size={12} />
+          </button>
+        </div>
+        {hits && hits.length > 0 && (
+          <div className="tree-column-hits">
+            列：{hits.slice(0, 4).join("、")}
+            {hits.length > 4 ? ` 等 ${hits.length} 个` : ""}
+          </div>
+        )}
+        {open && (
+          <div className="tree-columns">
+            {cols === undefined ? (
+              <div className="tree-empty">加载字段中…</div>
+            ) : cols === null ? (
+              <button className="tree-empty tree-retry" onClick={() => retryColumns(obj.name)}>
+                字段加载失败，点击重试
+              </button>
+            ) : cols.length === 0 ? (
+              <div className="tree-empty">（没有字段）</div>
+            ) : (
+              cols.map((c) => (
+                <div
+                  key={c.cid}
+                  className="tree-column"
+                  title={`${c.name} ${c.type}${c.primaryKey ? " · PRIMARY KEY" : ""}`}
+                >
+                  <span className="tree-column-name">
+                    {c.name}
+                    {c.primaryKey && <span className="tree-badge pk">PK</span>}
+                  </span>
+                  <span className="tree-column-type">{c.type || "ANY"}</span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <aside className="schema-tree">
       <div className="tree-root" title={info.path}>
@@ -148,10 +331,31 @@ export function SchemaTree() {
         <span className="tree-root-name">{info.fileName}</span>
       </div>
 
+      <div className="tree-search">
+        <Search size={12} className="tree-search-icon" />
+        <input
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder="搜索表、视图、列名"
+          spellCheck={false}
+          aria-label="搜索数据库对象"
+        />
+        {filter && (
+          <button
+            className="icon-btn tree-search-clear"
+            title="清除搜索"
+            aria-label="清除搜索"
+            onClick={() => setFilter("")}
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
+
       <Section
         title="表"
-        count={schema.tables?.length ?? 0}
-        open={sections.tables}
+        count={searching ? shownTables.length : regularTables.length}
+        open={searching ? shownTables.length > 0 : sections.tables}
         onToggle={() => toggle("tables")}
         action={
           writable ? (
@@ -165,35 +369,21 @@ export function SchemaTree() {
           ) : undefined
         }
       >
-        {(schema.tables ?? []).map((t) => (
-          <div
-            key={t.name}
-            className="tree-item-row"
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setMenu({ x: e.clientX, y: e.clientY, table: t.name });
-            }}
-          >
-            <button className="tree-item" onClick={() => openTable(connId, t.name)} title={`浏览 ${t.name}`}>
-              <Table2 size={13} className="tree-item-icon" />
-              <span className="tree-item-label">{t.name}</span>
-            </button>
-            <button
-              className="icon-btn tree-item-action"
-              onClick={() => openStructure(connId, t.name)}
-              title={`查看 ${t.name} 结构`}
-            >
-              <Info size={12} />
-            </button>
-          </div>
-        ))}
-        {(schema.tables?.length ?? 0) === 0 && <div className="tree-empty">（无表）</div>}
+        {shownTables.map((t) =>
+          objectNode(t, "table", `查看 ${t.name} 结构`, (e) => {
+            e.preventDefault();
+            setMenu({ x: e.clientX, y: e.clientY, table: t.name });
+          }),
+        )}
+        {shownTables.length === 0 && (
+          <div className="tree-empty">{searching ? "没有匹配的表" : "（无表）"}</div>
+        )}
       </Section>
 
       <Section
         title="视图"
-        count={schema.views?.length ?? 0}
-        open={sections.views}
+        count={searching ? shownViews.length : allViews.length}
+        open={searching ? shownViews.length > 0 : sections.views}
         onToggle={() => toggle("views")}
         action={
           writable ? (
@@ -207,30 +397,55 @@ export function SchemaTree() {
           ) : undefined
         }
       >
-        {(schema.views ?? []).map((v) => (
-          <div
-            key={v.name}
-            className="tree-item-row"
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setViewMenu({ x: e.clientX, y: e.clientY, view: v.name });
-            }}
-          >
-            <button className="tree-item" onClick={() => openTable(connId, v.name)} title={`浏览 ${v.name}`}>
-              <Eye size={13} className="tree-item-icon dim" />
-              <span className="tree-item-label">{v.name}</span>
-            </button>
-            <button
-              className="icon-btn tree-item-action"
-              onClick={() => openStructure(connId, v.name)}
-              title={`查看 ${v.name} 定义`}
-            >
-              <Info size={12} />
-            </button>
-          </div>
-        ))}
-        {(schema.views?.length ?? 0) === 0 && <div className="tree-empty">（无视图）</div>}
+        {shownViews.map((v) =>
+          objectNode(v, "view", `查看 ${v.name} 定义`, (e) => {
+            e.preventDefault();
+            setViewMenu({ x: e.clientX, y: e.clientY, view: v.name });
+          }),
+        )}
+        {shownViews.length === 0 && (
+          <div className="tree-empty">{searching ? "没有匹配的视图" : "（无视图）"}</div>
+        )}
       </Section>
+
+      {shadows.length > 0 && (
+        <Section
+          title="影子表"
+          count={shownShadows.length}
+          open={searching ? shownShadows.length > 0 : sections.shadows}
+          onToggle={() => toggle("shadows")}
+        >
+          <div className="tree-section-note">
+            虚拟表（FTS / R-Tree 等）的内部表，由虚拟表自己维护，只能浏览。
+          </div>
+          {shownShadows.map((t) => (
+            <div
+              key={t.name}
+              className="tree-item-row"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu({ x: e.clientX, y: e.clientY, table: t.name, shadow: true });
+              }}
+            >
+              <button
+                className="tree-item"
+                onClick={() => openTable(connId, t.name)}
+                title={`浏览 ${t.name}（影子表，只读）`}
+              >
+                <Table2 size={13} className="tree-item-icon dim" />
+                <span className="tree-item-label">{t.name}</span>
+              </button>
+              <button
+                className="icon-btn tree-item-action"
+                onClick={() => openStructure(connId, t.name)}
+                title={`查看 ${t.name} 结构`}
+              >
+                <Info size={12} />
+              </button>
+            </div>
+          ))}
+        </Section>
+      )}
 
       <Section
         title="索引"
@@ -286,31 +501,36 @@ export function SchemaTree() {
           items={[
             { label: "浏览数据", onClick: () => openTable(connId, menu.table) },
             { label: "查看结构", onClick: () => openStructure(connId, menu.table) },
-            {
-              label: "新建索引",
-              icon: <Plus size={13} />,
-              disabled: !writable,
-              onClick: () => setCreateIndexFor(menu.table),
-            },
-            {
-              // 源库只读也能传输：传输只读取源表
-              label: "传输到其他库…",
-              icon: <ArrowRightLeft size={13} />,
-              onClick: () => setTransferTable(menu.table),
-            },
-            {
-              label: "重命名表",
-              icon: <Pencil size={13} />,
-              disabled: !writable,
-              onClick: () => flow.beginRenameTable(menu.table),
-            },
-            {
-              label: "删除表",
-              icon: <Trash2 size={13} />,
-              danger: true,
-              disabled: !writable,
-              onClick: () => flow.confirmDropTable(menu.table),
-            },
+            // 影子表只读：结构操作与导入式的写入都会让虚拟表损坏，菜单里不给入口
+            ...(menu.shadow
+              ? []
+              : [
+                  {
+                    label: "新建索引",
+                    icon: <Plus size={13} />,
+                    disabled: !writable,
+                    onClick: () => setCreateIndexFor(menu.table),
+                  },
+                  {
+                    // 源库只读也能传输：传输只读取源表
+                    label: "传输到其他库…",
+                    icon: <ArrowRightLeft size={13} />,
+                    onClick: () => setTransferTable(menu.table),
+                  },
+                  {
+                    label: "重命名表",
+                    icon: <Pencil size={13} />,
+                    disabled: !writable,
+                    onClick: () => flow.beginRenameTable(menu.table),
+                  },
+                  {
+                    label: "删除表",
+                    icon: <Trash2 size={13} />,
+                    danger: true,
+                    disabled: !writable,
+                    onClick: () => flow.confirmDropTable(menu.table),
+                  },
+                ]),
           ]}
         />
       )}

@@ -3,7 +3,7 @@ import { ArrowRightLeft } from "lucide-react";
 import { Events } from "@wailsio/runtime";
 import * as api from "../api";
 import { useConnectionsStore } from "../stores/connectionsStore";
-import { toastError, toastInfo, toastSuccess } from "../stores/toastStore";
+import { toastError, toastInfo, toastSuccess, toastWarn } from "../stores/toastStore";
 import type { TransferPreview, TransferRequest } from "../types";
 import { TRANSFER_PROGRESS_EVENT } from "../utils/constants";
 import { Modal } from "./Modal";
@@ -46,7 +46,8 @@ export function TransferWizard({
 
   /** 候选目标连接（排除源连接；含只读连接，选项中禁用并提示）。 */
   const targetConns = conns.filter((c) => c.id !== connId);
-  const sourceTables = (sourceConn?.schema?.tables ?? []).map((t) => t.name);
+  // 影子表是虚拟表的内部表，不单独传输
+  const sourceTables = (sourceConn?.schema?.tables ?? []).filter((t) => t.kind !== "shadow").map((t) => t.name);
 
   const buildRequest = (): TransferRequest => ({
     sourceConnId: connId,
@@ -79,7 +80,7 @@ export function TransferWizard({
 
   const doPreview = async () => {
     if (!targetConnId) {
-      toastError("请选择目标连接（同库复制请在 SQL 查询页执行）");
+      toastWarn("请选择目标连接（同库复制请在 SQL 查询页执行）");
       return;
     }
     setBusy(true);
@@ -243,8 +244,26 @@ export function TransferWizard({
                 ))}
               </ul>
             )}
+            {preview.targetCreateDdl && (
+              // 目标侧将执行的语句（体验优化 8）：改名传输时表名与索引/触发的 ON 子句都已改写，
+              // 展示的就是将要执行的，而不是源表原文
+              <details className="transfer-ddl" open>
+                <summary className="muted small">
+                  目标侧将执行的语句（建表
+                  {(preview.targetIndexDdls ?? []).length > 0 ? ` + ${preview.targetIndexDdls!.length} 个索引` : ""}
+                  {(preview.targetTriggerDdls ?? []).length > 0 ? ` + ${preview.targetTriggerDdls!.length} 个触发器` : ""}）
+                </summary>
+                <pre className="ddl sql-preview">{preview.targetCreateDdl}</pre>
+                {(preview.targetIndexDdls ?? []).map((ddl, i) => (
+                  <pre key={`i${i}`} className="ddl sql-preview">{ddl}</pre>
+                ))}
+                {(preview.targetTriggerDdls ?? []).map((ddl, i) => (
+                  <pre key={`t${i}`} className="ddl sql-preview">{ddl}</pre>
+                ))}
+              </details>
+            )}
             <details>
-              <summary className="muted small">源表 DDL</summary>
+              <summary className="muted small">源表 DDL 原文</summary>
               <pre className="ddl sql-preview">{preview.sourceDdl}</pre>
             </details>
           </div>

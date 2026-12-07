@@ -55,6 +55,7 @@ export function ApplyTableOp(connID: string, op: domain$0.TableOp): $Cancellable
  * ApplyTableRedesign 执行表重建（重新校验后执行）。数据拷贝按 rowid
  * 分块（V3.0），块间通过 RedesignProgressEvent 事件回报进度；
  * WITHOUT ROWID 表无法分块，仅发一次总进度。任一步失败整体回滚。
+ * 重建同时登记到 taskreg（体验优化 2）：全局任务界面能看到进度并中止，中止即回滚。
  */
 export function ApplyTableRedesign(connID: string, rd: domain$0.TableRedesign): $CancellablePromise<void> {
     return $Call.ByID(152143932, connID, rd);
@@ -174,4 +175,11 @@ export function PreviewTableOp(connID: string, op: domain$0.TableOp): $Cancellab
  */
 export function PreviewTableRedesign(connID: string, rd: domain$0.TableRedesign): $CancellablePromise<domain$0.RedesignPreview> {
     return $Call.ByID(2493318132, connID, rd);
+}
+
+/**
+ * SearchColumns 按列名搜索，返回命中的 表/视图 → 列（体验优化 5：对象树的搜索框）。
+ */
+export function SearchColumns(connID: string, query: string): $CancellablePromise<domain$0.ColumnMatch[] | null> {
+    return $Call.ByID(2287964250, connID, query);
 }
