@@ -482,7 +482,14 @@ func (b *boundSchema) previewDropColumn(op domain.TableOp) (domain.TableOpPrevie
 			}
 		}
 		if covered {
-			return domain.TableOpPreview{Blocked: fmt.Sprintf("字段被索引 %q 使用，请先删除该索引", idx.Name)}, nil
+			if idx.Origin == "c" {
+				return domain.TableOpPreview{Blocked: fmt.Sprintf("字段被索引 %q 使用，请先删除该索引", idx.Name)}, nil
+			}
+			// 约束自动创建的索引（sqlite_autoindex_*）不能单独删除；SQLite 也不允许直接
+			// 删除带 UNIQUE 约束的列，出路只有重新设计表
+			return domain.TableOpPreview{Blocked: fmt.Sprintf(
+				"字段带有 UNIQUE 约束（索引 %q 由约束自动创建，不能单独删除），不能直接删除；请在「重新设计表」中去掉该约束或删除该字段",
+				idx.Name)}, nil
 		}
 		if !covered && repository.ContainsIdentifier(idx.SQL, op.Column) {
 			return domain.TableOpPreview{Blocked: fmt.Sprintf("字段被部分索引 %q 的 WHERE 子句引用，请先删除该索引", idx.Name)}, nil

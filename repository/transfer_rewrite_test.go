@@ -96,3 +96,38 @@ func TestRewriteCreateTableName(t *testing.T) {
 		t.Errorf("含白名单以外字符的目标表名应被拒绝")
 	}
 }
+
+// 改名传输时自引用外键的 REFERENCES 子句必须跟着改（P3-26）：外键引用的父表就是这张表
+// 自己，表名变了引用不变，目标库里的外键就指向一个不存在的旧表名。
+func TestRewriteSelfReferences(t *testing.T) {
+	cases := []struct{ name, ddl, want string }{
+		{"列级自引用", `CREATE TABLE emp (id INTEGER PRIMARY KEY, mgr INT REFERENCES emp(id))`,
+			`CREATE TABLE emp (id INTEGER PRIMARY KEY, mgr INT REFERENCES "staff"(id))`},
+		{"表级外键与大小写", `CREATE TABLE emp (id INT, boss INT, FOREIGN KEY (boss) REFERENCES EMP (id))`,
+			`CREATE TABLE emp (id INT, boss INT, FOREIGN KEY (boss) REFERENCES "staff" (id))`},
+		{"引用别的表原样保留", `CREATE TABLE emp (id INT, dept INT REFERENCES dept(id), mgr INT REFERENCES "emp")`,
+			`CREATE TABLE emp (id INT, dept INT REFERENCES dept(id), mgr INT REFERENCES "staff")`},
+		{"带 schema 前缀只替换表名", `CREATE TABLE emp (mgr INT REFERENCES main.emp(id))`,
+			`CREATE TABLE emp (mgr INT REFERENCES main."staff"(id))`},
+		{"方括号引用的表名", `CREATE TABLE emp (mgr INT REFERENCES [emp] (id))`,
+			`CREATE TABLE emp (mgr INT REFERENCES "staff" (id))`},
+		{"名字相似的其他表不算自引用", `CREATE TABLE emp (a INT REFERENCES emp2(id), b INT REFERENCES emp_archive(id), c INT REFERENCES "em p"(id), d INT REFERENCES "EMP2"(id))`,
+			`CREATE TABLE emp (a INT REFERENCES emp2(id), b INT REFERENCES emp_archive(id), c INT REFERENCES "em p"(id), d INT REFERENCES "EMP2"(id))`},
+		{"字符串、注释与引号标识符里的关键字不碰", "CREATE TABLE emp (\"references\" INT, note TEXT DEFAULT 'REFERENCES emp', " +
+			"x INT, /* REFERENCES emp */ y INT REFERENCES emp -- trailing\n , z TEXT)",
+			"CREATE TABLE emp (\"references\" INT, note TEXT DEFAULT 'REFERENCES emp', " +
+				"x INT, /* REFERENCES emp */ y INT REFERENCES \"staff\" -- trailing\n , z TEXT)"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := rewriteSelfReferences(c.ddl, "emp", `"staff"`)
+			if !ok || got != c.want {
+				t.Fatalf("rewriteSelfReferences = %q, %v; want %q", got, ok, c.want)
+			}
+		})
+	}
+	// 引号未闭合：必须失败而不是原样放行
+	if got, ok := rewriteSelfReferences(`CREATE TABLE emp (mgr INT REFERENCES "emp(id))`, "emp", `"staff"`); ok {
+		t.Errorf("引号未闭合不应改写成功，实际 %q", got)
+	}
+}

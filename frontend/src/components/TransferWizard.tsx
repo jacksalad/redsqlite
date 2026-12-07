@@ -3,7 +3,7 @@ import { ArrowRightLeft } from "lucide-react";
 import { Events } from "@wailsio/runtime";
 import * as api from "../api";
 import { useConnectionsStore } from "../stores/connectionsStore";
-import { toastError, toastSuccess } from "../stores/toastStore";
+import { toastError, toastInfo, toastSuccess } from "../stores/toastStore";
 import type { TransferPreview, TransferRequest } from "../types";
 import { TRANSFER_PROGRESS_EVENT } from "../utils/constants";
 import { Modal } from "./Modal";
@@ -12,6 +12,8 @@ import { Modal } from "./Modal";
  * 跨连接传输向导（V3.0）：选源表 → 选目标连接与表名 → 冲突预检 → 进度执行。
  * 源/目标是两个已打开连接（同连接复制走 SQL 页）；目标侧单事务，
  * 失败整体回滚；rowid/自增计数不保留。
+ * 外键引用的父表在目标库不存在时，带数据传输在预检期阻断（否则会留下悬空引用）；
+ * 父表存在但缺行时数据照常复制，完成后按 fkViolations 提示。
  */
 export function TransferWizard({
   connId,
@@ -97,6 +99,12 @@ export function TransferWizard({
     try {
       const result = await api.applyTransfer(buildRequest());
       toastSuccess(`传输完成：已复制 ${result.rowsCopied} 行（${result.elapsedMs} ms）`);
+      // 数据照常复制，但被引用的表没传或行不全时，新表里会有悬空引用
+      if ((result.fkViolations ?? 0) > 0) {
+        toastInfo(
+          `有 ${result.fkViolations} 处外键引用在目标库里找不到对应记录（悬空引用），请确认被引用的表已传输且数据完整`,
+        );
+      }
       await refreshSchema(targetConnId);
       onClose();
     } catch (error) {

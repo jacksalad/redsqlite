@@ -3,6 +3,7 @@ import { Modal } from "./Modal";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useUiStore } from "../stores/uiStore";
 import { toastSuccess } from "../stores/toastStore";
+import { settleNumberInput } from "../utils/settingsInput";
 import type { Settings } from "../types";
 
 /** 设置弹窗（文档 6.1：WAL 为可选；13.3：默认限制）。 */
@@ -53,14 +54,11 @@ export function SettingsModal() {
             <span>表数据每页行数</span>
             <span className="muted small">10 – 1000</span>
           </div>
-          <input
-            type="number"
+          <NumberField
+            value={draft.pageSize}
             min={10}
             max={1000}
-            value={draft.pageSize}
-            onChange={(e) =>
-              setDraft((d) => ({ ...d, pageSize: clamp(Number(e.target.value), 10, 1000, 100) }))
-            }
+            onCommit={(pageSize) => setDraft((d) => ({ ...d, pageSize }))}
           />
         </label>
 
@@ -69,17 +67,11 @@ export function SettingsModal() {
             <span>SQL 执行超时（秒）</span>
             <span className="muted small">1 – 600，超时自动中止</span>
           </div>
-          <input
-            type="number"
+          <NumberField
+            value={Math.round(draft.queryTimeoutMs / 1000)}
             min={1}
             max={600}
-            value={Math.round(draft.queryTimeoutMs / 1000)}
-            onChange={(e) =>
-              setDraft((d) => ({
-                ...d,
-                queryTimeoutMs: clamp(Number(e.target.value), 1, 600, 30) * 1000,
-              }))
-            }
+            onCommit={(seconds) => setDraft((d) => ({ ...d, queryTimeoutMs: seconds * 1000 }))}
           />
         </label>
 
@@ -88,15 +80,12 @@ export function SettingsModal() {
             <span>单次查询最大返回行数</span>
             <span className="muted small">100 – 1000000，超出部分截断（可导出全部）</span>
           </div>
-          <input
-            type="number"
+          <NumberField
+            value={draft.maxQueryRows}
             min={100}
             max={1000000}
             step={100}
-            value={draft.maxQueryRows}
-            onChange={(e) =>
-              setDraft((d) => ({ ...d, maxQueryRows: clamp(Number(e.target.value), 100, 1000000, 10000) }))
-            }
+            onCommit={(maxQueryRows) => setDraft((d) => ({ ...d, maxQueryRows }))}
           />
         </label>
 
@@ -129,6 +118,20 @@ export function SettingsModal() {
           />
         </label>
 
+        <label className="settings-row">
+          <div>
+            <span>导出 CSV 时防范公式注入</span>
+            <span className="muted small">
+              给以 = + - @ 开头的文本加一个单引号，避免用 Excel 打开时被当作公式执行；纯数字不受影响
+            </span>
+          </div>
+          <input
+            type="checkbox"
+            checked={!draft.exportRawCSV}
+            onChange={(e) => setDraft((d) => ({ ...d, exportRawCSV: !e.target.checked }))}
+          />
+        </label>
+
         <p className="muted small settings-note">
           设置保存在用户配置目录（%APPDATA%\RedSQLite），修改失败会提示具体原因。
         </p>
@@ -137,7 +140,47 @@ export function SettingsModal() {
   );
 }
 
-function clamp(v: number, min: number, max: number, fallback: number): number {
-  if (!Number.isFinite(v)) return fallback;
-  return Math.min(max, Math.max(min, v));
+/** 数字设置项：编辑期间保留原始输入，失焦或回车时才按范围收拢。
+ *  逐键 clamp 会把正在输入的 5000 先抬到下限、再一路改成另一个数。 */
+function NumberField({
+  value,
+  min,
+  max,
+  step,
+  onCommit,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  onCommit: (next: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  // 草稿被重置（重新打开弹窗）时同步显示
+  useEffect(() => {
+    setText(String(value));
+  }, [value]);
+
+  const commit = () => {
+    const next = settleNumberInput(text, min, max, value);
+    setText(String(next));
+    if (next !== value) onCommit(next);
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter") return;
+        commit();
+        e.currentTarget.blur();
+      }}
+    />
+  );
 }

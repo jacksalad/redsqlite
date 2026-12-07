@@ -95,12 +95,13 @@ func (s *QueryService) Execute(connID string, sqlText string) (domain.QueryResul
 	return result, nil
 }
 
-// sqlPreview 截取 SQL 前缀用于日志，避免整条超长 SQL 刷屏。
+// sqlPreview 生成写进日志的 SQL 摘要：遮蔽字面量（失败的 INSERT/UPDATE 常带着口令、
+// 令牌一类的值，排查问题用不到）后截取前缀，避免整条超长 SQL 刷屏。
 func sqlPreview(sqlText string) string {
 	const max = 200
-	r := []rune(sqlText)
+	r := []rune(sqliteutil.MaskLiterals(sqlText))
 	if len(r) <= max {
-		return sqlText
+		return string(r)
 	}
 	return string(r[:max]) + "…"
 }

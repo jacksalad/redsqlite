@@ -197,3 +197,52 @@ func TestGetViewDefinition(t *testing.T) {
 		t.Fatal("读取表对象应报错")
 	}
 }
+
+// 回归（P3-29）：SQL 页可以建出不加引号的非 ASCII 视图名（SQLite 裸标识符允许任意
+// 非 ASCII 字符）。解析 CREATE VIEW 原文时裸名只认 ASCII，匹配不上就把整条 DDL 当成
+// 主体回填——设计器里显示的是 `CREATE VIEW … AS SELECT …`，一保存就报
+// "视图主体必须是 SELECT"。SQLite 保存建视图语句时会去掉 IF NOT EXISTS、schema 前缀
+// 与注释，所以原文总是 CREATE VIEW <名> AS <主体> 的形态。
+func TestGetViewDefinitionBareNames(t *testing.T) {
+	svc, conn := newTestSchemaService(t)
+	db, _ := svc.store.DB(conn)
+	for _, name := range []string{"订单汇总", "v$1", "_v", "V1", "混合Abc9"} {
+		if _, err := db.Exec("CREATE VIEW " + name + " AS SELECT id FROM users"); err != nil {
+			t.Fatalf("建视图失败: %v", err)
+		}
+		spec, err := svc.GetViewDefinition(conn, name)
+		if err != nil || spec.Name != name || spec.Body != "SELECT id FROM users" {
+			t.Fatalf("视图 %q 的定义解析错误: %+v err=%v", name, spec, err)
+		}
+		// 回填的主体必须能原样保存
+		p, err := svc.PreviewAlterView(conn, domain.ViewSpec{Name: name, OldName: name, Body: spec.Body})
+		if err != nil || p.Blocked != "" {
+			t.Fatalf("视图 %q 回填的主体应能保存: blocked=%q err=%v", name, p.Blocked, err)
+		}
+	}
+}
+
+// parseViewDDL 的四种引用形式与解析失败的兜底：解析不了时明确报错，
+// 而不是把整条 DDL 当成主体。
+func TestParseViewDDL(t *testing.T) {
+	cases := []struct{ ddl, name, body string }{
+		{"CREATE VIEW v AS SELECT 1", "v", "SELECT 1"},
+		{"CREATE VIEW 订单 AS SELECT id FROM t", "订单", "SELECT id FROM t"},
+		{`CREATE VIEW "我的 视图" AS SELECT 1 AS n`, "我的 视图", "SELECT 1 AS n"},
+		{`CREATE VIEW "v""q" AS SELECT 2`, `v"q`, "SELECT 2"},
+		{"CREATE VIEW [v br] AS SELECT 3", "v br", "SELECT 3"},
+		{"CREATE VIEW `v bt` AS SELECT 4", "v bt", "SELECT 4"},
+		{"  CREATE view\n  v\n  as\n  SELECT 5  ", "v", "SELECT 5"},
+	}
+	for _, c := range cases {
+		name, body, err := parseViewDDL(c.ddl)
+		if err != nil || name != c.name || body != c.body {
+			t.Errorf("parseViewDDL(%q) = %q, %q, %v; want %q, %q", c.ddl, name, body, err, c.name, c.body)
+		}
+	}
+	for _, ddl := range []string{"", "SELECT 1", "CREATE TABLE v (x)", "CREATE VIEW \"unterminated AS SELECT 1", "CREATE VIEW 1 AS SELECT 1"} {
+		if _, _, err := parseViewDDL(ddl); err == nil {
+			t.Errorf("parseViewDDL(%q) 应报错", ddl)
+		}
+	}
+}

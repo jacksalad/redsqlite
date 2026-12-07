@@ -633,6 +633,44 @@ func (r *DataRepository) InsertRow(ctx context.Context, table string, values map
 	return id, nil
 }
 
+// checkRowKeys 校验行定位字段恰好是这张表的主键列（或无主键 rowid 表的 __rowid__）。
+// key 来自前端：若可以是任意列，一次「更新单元格 / 删除行 / 复制行」就会作用到所有
+// 匹配的行上；复合主键缺列时定位同样不唯一。keys 是一次操作涉及的全部行。
+func (r *DataRepository) checkRowKeys(table string, keys ...map[string]any) error {
+	if len(keys) == 0 {
+		return fmt.Errorf("缺少行定位字段（主键或 rowid）")
+	}
+	keyCols, editable, err := r.KeyColumns(table)
+	if err != nil {
+		return err
+	}
+	if !editable {
+		return fmt.Errorf("表 %q 没有可用的行定位字段（主键或 rowid），无法按行修改", table)
+	}
+	allowed := make(map[string]bool, len(keyCols))
+	for _, c := range keyCols {
+		allowed[c] = true
+	}
+	for i, key := range keys {
+		where := ""
+		if len(keys) > 1 {
+			where = fmt.Sprintf("第 %d 行", i+1)
+		}
+		if len(key) == 0 {
+			return fmt.Errorf("%s缺少行定位字段", where)
+		}
+		if len(key) != len(keyCols) {
+			return fmt.Errorf("%s的行定位字段不完整（应为：%s）", where, strings.Join(keyCols, "、"))
+		}
+		for name := range key {
+			if !allowed[name] {
+				return fmt.Errorf("%s的行定位字段 %q 不是表 %q 的主键", where, name, table)
+			}
+		}
+	}
+	return nil
+}
+
 // columnExists 判断列是否属于表（以表结构为准）。
 func (r *DataRepository) columnExists(table, column string) (bool, error) {
 	columns, err := r.schema.GetTableColumns(table)
@@ -687,6 +725,9 @@ func (r *DataRepository) UpdateCell(ctx context.Context, table string, key map[s
 		return 0, fmt.Errorf("单元格值无效: %w", err)
 	}
 
+	if err := r.checkRowKeys(table, key); err != nil {
+		return 0, err
+	}
 	whereSQL, whereArgs, err := buildRowSelector(key)
 	if err != nil {
 		return 0, err
@@ -720,6 +761,9 @@ func (r *DataRepository) DeleteRows(ctx context.Context, table string, keys []ma
 	quotedTable, err := identifier.QuoteExisting(table)
 	if err != nil {
 		return 0, fmt.Errorf("表名非法: %w", err)
+	}
+	if err := r.checkRowKeys(table, keys...); err != nil {
+		return 0, err
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -772,6 +816,9 @@ func (r *DataRepository) GetCellBlob(ctx context.Context, table string, key map[
 	}
 	quotedColumn := identifier.Quote(column)
 
+	if err := r.checkRowKeys(table, key); err != nil {
+		return domain.BinaryContent{}, err
+	}
 	whereSQL, whereArgs, err := buildRowSelector(key)
 	if err != nil {
 		return domain.BinaryContent{}, err
@@ -873,6 +920,9 @@ func (r *DataRepository) DuplicateRows(ctx context.Context, table string, keys [
 	}
 	colList := strings.Join(copyCols, ", ")
 
+	if err := r.checkRowKeys(table, keys...); err != nil {
+		return 0, err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("开启事务失败: %w", err)

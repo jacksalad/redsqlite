@@ -28,4 +28,16 @@ describe("TabPanes", () => {
     const html = renderToString(<TabPanes items={items} activeId={null} render={render} />);
     expect(html.match(/class="tab-pane hidden"/g)).toHaveLength(3);
   });
+
+  it("有 Tab 但没有可见 Tab 时显示空状态（切到一个还没有 Tab 的连接）", () => {
+    // 全部隐藏又没有空状态提示的话，内容区是一片空白
+    const html = renderToString(<TabPanes items={items} activeId={null} render={render} />);
+    expect(html).toContain("empty-tab-state");
+    expect(html.match(/class="tab-pane hidden"/g)).toHaveLength(3);
+  });
+
+  it("有可见 Tab 时不显示空状态", () => {
+    const html = renderToString(<TabPanes items={items} activeId="a" render={render} />);
+    expect(html).not.toContain("empty-tab-state");
+  });
 });

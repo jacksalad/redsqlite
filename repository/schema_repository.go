@@ -889,6 +889,25 @@ func (r *SchemaRepository) NameExists(name string) (bool, error) {
 	return typ != "", nil
 }
 
+// NameExistsFold 同 NameExists，但按 SQLite 标识符规则不区分 ASCII 大小写
+// （sqlite_master 的 name = ? 是 BINARY 比较：目标库里的 USERS 同样满足
+// 对 users 的引用，也算与 users 同名冲突）。
+func (r *SchemaRepository) NameExistsFold(name string) (bool, error) {
+	db, err := r.store.DB(r.connID)
+	if err != nil {
+		return false, err
+	}
+	var typ string
+	err = db.QueryRowContext(r.ctx(), `SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE`, name).Scan(&typ)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("查询对象类型失败: %w", err)
+	}
+	return true, nil
+}
+
 // ForeignKeyRef 一条外键引用描述。
 type ForeignKeyRef struct {
 	FromTable string // 定义外键的表（子表）
@@ -929,6 +948,32 @@ func (r *SchemaRepository) ForeignKeysReferencing(table, column string) ([]Forei
 	}
 
 	var refs []ForeignKeyRef
+	// 没写被引用列的外键隐式引用父表主键：只有主键列才算被引用（其余列删了不影响它）。
+	// 必须在下面逐表扫描之前读完：扫描期间 foreign_key_list 的结果集占着唯一连接，
+	// 那时再发查询会永久阻塞。
+	parentKey := map[string]bool{}
+	if column != "" {
+		if q, err := identifier.QuoteExisting(table); err == nil {
+			rows, err := db.QueryContext(r.ctx(), "PRAGMA table_info("+q+")")
+			if err != nil {
+				return nil, fmt.Errorf("读取主键列失败: %w", err)
+			}
+			for rows.Next() {
+				var cid, notNull, pk int
+				var name, typ string
+				var dflt sql.NullString
+				if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil || pk == 0 {
+					continue
+				}
+				parentKey[strings.ToLower(name)] = true
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return nil, fmt.Errorf("读取主键列失败: %w", err)
+			}
+		}
+	}
 	for _, tbl := range tables {
 		qtbl, err := identifier.QuoteExisting(tbl)
 		if err != nil {
@@ -961,9 +1006,15 @@ func (r *SchemaRepository) ForeignKeysReferencing(table, column string) ([]Forei
 				continue
 			}
 			// 列级：父表方向（其他表引用 table.column）与子表方向（本表以 column 为外键列）
-			if strings.EqualFold(toTable, table) && (toCol.String == column || !toCol.Valid) {
-				refs = append(refs, ref)
-			} else if tbl == table && fromCol.String == column {
+			if strings.EqualFold(toTable, table) {
+				if strings.EqualFold(toCol.String, column) {
+					refs = append(refs, ref)
+					continue
+				}
+				if !toCol.Valid && parentKey[strings.ToLower(column)] {
+					refs = append(refs, ref)
+				}
+			} else if strings.EqualFold(tbl, table) && strings.EqualFold(fromCol.String, column) {
 				refs = append(refs, ref)
 			}
 		}

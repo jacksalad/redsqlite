@@ -53,6 +53,7 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
       // 同路径复用：连接已打开则直接激活对应 Tab
       if (info.reused && get().conns.some((c) => c.id === info.connId)) {
         set({ activeId: info.connId, opening: false });
+        useTabsStore.getState().focusConn(info.connId);
         toastInfo("该数据库已打开，已切换到对应标签页");
         return true;
       }
@@ -68,6 +69,9 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
         activeId: info.connId,
         opening: false,
       }));
+      // Tab 焦点跟着连接走（不变量 9）：新库还没有 Tab，内容区给出空状态，
+      // 而不是继续显示上一个库的页面
+      useTabsStore.getState().focusConn(info.connId);
       void get().loadRecent();
       return true;
     } catch (error) {
@@ -83,13 +87,11 @@ export const useConnectionsStore = create<ConnectionsState>((set, get) => ({
     } catch (error) {
       toastError(error);
     }
-    set((s) => {
-      const conns = s.conns.filter((c) => c.id !== id);
-      const activeId =
-        s.activeId === id ? (conns.length > 0 ? conns[conns.length - 1].id : null) : s.activeId;
-      return { conns, activeId };
-    });
-    useTabsStore.getState().closeConnTabs(id);
+    // 剩余连接里最后一个接替为激活连接；它的 Tab（若有）接替为当前 Tab
+    const rest = get().conns.filter((c) => c.id !== id);
+    const nextActive = get().activeId === id ? (rest.length > 0 ? rest[rest.length - 1].id : null) : get().activeId;
+    set({ conns: rest, activeId: nextActive });
+    useTabsStore.getState().closeConnTabs(id, nextActive ?? undefined);
   },
 
   activate: (id: string) => {

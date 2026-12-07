@@ -31,4 +31,7 @@ type TransferPreview struct {
 type TransferResult struct {
 	RowsCopied int64 `json:"rowsCopied"`
 	ElapsedMs  int64 `json:"elapsedMs"`
+	// FKViolations 目标新表里没有对应父记录的外键引用数（被引用的表没传、行不全，
+	// 或源库自带的违例）。数据照常复制，由前端提示用户。
+	FKViolations int64 `json:"fkViolations,omitempty"`
 }

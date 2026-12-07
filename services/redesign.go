@@ -200,6 +200,15 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	if collateOutsideTableUnique(ddl) {
 		return blocked(fmt.Sprintf("建表语句包含 %s 约束（无法从系统表还原），暂不支持重建", "COLLATE"))
 	}
+	// 约束上的 ON CONFLICT 冲突解决方式与外键上的 DEFERRABLE 同样不在任何系统表里：
+	// 重建后插入冲突时本该 REPLACE 的变成报错，本该延迟到提交才检查的外键变成立即检查
+	if clause := unrecoverableConstraint(ddl); clause != "" {
+		msg := fmt.Sprintf("建表语句包含 %s 子句（无法从系统表还原），暂不支持重建", clause)
+		if clause == "ON CONFLICT" {
+			msg += "；ON CONFLICT ABORT 是默认行为，可删掉该子句后再重建"
+		}
+		return blocked(msg)
+	}
 
 	// ---------- 列清单校验与映射 ----------
 	existing := map[string]bool{}
@@ -503,12 +512,24 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 	// 而这类表正是靠 rowid 定位行（不变量 4），外部按 rowid 记下的引用会全部错位。
 	// 新设计带 INTEGER PRIMARY KEY（rowid 别名）时 rowid 由该列的值决定，无从保留；
 	// 列名占用了 rowid/_rowid_/oid 时这些名字指向的是普通列，也不能拿来拷贝
-	keepRowid := !withoutRowid &&
-		!(len(pkCols) == 1 && strings.EqualFold(strings.TrimSpace(pkCols[0].Type), "INTEGER")) &&
-		!hasRowidName(cols, finalNames)
+	keepRowid := !withoutRowid && !hasRowidName(cols, finalNames)
+	if keepRowid && len(insertCols) > 0 && len(pkCols) == 1 &&
+		strings.EqualFold(strings.TrimSpace(pkCols[0].Type), "INTEGER") {
+		keepRowid = false
+	}
 	if keepRowid {
 		insertCols = append([]string{"rowid"}, insertCols...)
 		selectCols = append([]string{"rowid"}, selectCols...)
+	}
+	if len(insertCols) == 0 {
+		// 全部旧列都删除、只剩新增列：删列不删行，原表 N 行新表就是 N 行默认值
+		// （显式列出 rowid，其余列由 INSERT 取默认值）。没有 rowid 可列就生成不了这些行，
+		// 旧做法 INSERT … DEFAULT VALUES 不管原表多少行都只留下一行
+		reason := "新增列占用了 rowid/_rowid_/oid 名字"
+		if withoutRowid {
+			reason = "WITHOUT ROWID 表没有 rowid"
+		}
+		return blocked("删除全部旧列后无法为新增列逐行生成默认值（" + reason + "），请至少保留一个旧列")
 	}
 	tableQ, err := identifier.QuoteExisting(rd.Table)
 	if err != nil {
@@ -519,29 +540,19 @@ func (b *boundSchema) buildRedesign(rd domain.TableRedesign) (domain.RedesignPre
 		return blocked("临时表名非法")
 	}
 
-	copySQL := ""
-	if len(insertCols) > 0 {
-		copySQL = fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s",
-			tempQ, strings.Join(insertCols, ", "), strings.Join(selectCols, ", "), tableQ)
-	} else {
-		// 全部为新增列：仅建空表
-		copySQL = fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", tempQ)
-	}
+	copySQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s",
+		tempQ, strings.Join(insertCols, ", "), strings.Join(selectCols, ", "), tableQ)
 
 	// 执行计划（V3.0）：拷数据独立成步骤，rowid 表按块执行并回报进度
 	plan.Pre = []string{createSQL}
-	if len(insertCols) > 0 {
-		plan.Copy = &repository.RedesignCopyStep{
-			Target:     tempQ,
-			TargetCols: insertCols,
-			Source:     tableQ,
-			SourceCols: selectCols,
-			ByRowid:    !withoutRowid,
-		}
-		plan.Copy.Total, _ = b.data.CountAll(rd.Table)
-	} else {
-		plan.Pre = append(plan.Pre, copySQL)
+	plan.Copy = &repository.RedesignCopyStep{
+		Target:     tempQ,
+		TargetCols: insertCols,
+		Source:     tableQ,
+		SourceCols: selectCols,
+		ByRowid:    !withoutRowid,
 	}
+	plan.Copy.Total, _ = b.data.CountAll(rd.Table)
 
 	quoteFinalTable := identifier.QuoteExisting // 未改名：已有名字
 	if finalTable != rd.Table {
@@ -877,6 +888,54 @@ func collateOutsideTableUnique(ddl string) bool {
 		}
 	}
 	return false
+}
+
+// unrecoverableConstraint 返回建表语句里无法从系统表还原、重建必然丢失的子句名
+// （没有则返回 ""）：约束上的 ON CONFLICT 冲突解决方式、外键上的 DEFERRABLE
+// （PRAGMA table_info / index_list / foreign_key_list 都不记录它们）。
+// 默认写法 NOT DEFERRABLE 不丢信息；引号内的文本与注释不计。
+func unrecoverableConstraint(ddl string) string {
+	prev := "" // 上一个裸单词（大写），用于识别 "ON CONFLICT" 与 "NOT DEFERRABLE"
+	for i := 0; i < len(ddl); {
+		c := ddl[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			i = skipQuotedIdentifier(ddl, i)
+			prev = ""
+		case c == '-' && i+1 < len(ddl) && ddl[i+1] == '-':
+			for i < len(ddl) && ddl[i] != '\n' {
+				i++
+			}
+			prev = ""
+		case c == '/' && i+1 < len(ddl) && ddl[i+1] == '*':
+			i += 2
+			for i+1 < len(ddl) && !(ddl[i] == '*' && ddl[i+1] == '/') {
+				i++
+			}
+			i = min(i+2, len(ddl))
+			prev = ""
+		case isWordByte(c):
+			j := i
+			for j < len(ddl) && isWordByte(ddl[j]) {
+				j++
+			}
+			word := strings.ToUpper(ddl[i:j])
+			switch {
+			case word == "CONFLICT" && prev == "ON":
+				return "ON CONFLICT"
+			case word == "DEFERRABLE" && prev != "NOT":
+				return "DEFERRABLE"
+			}
+			prev = word
+			i = j
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		default:
+			prev = ""
+			i++
+		}
+	}
+	return ""
 }
 
 // skipQuotedIdentifier 跳过 ddl[i] 处引号开始的字符串字面量 / 引号标识符

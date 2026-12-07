@@ -231,6 +231,11 @@ export function QueryPage({ tab, active }: { tab: Tab; active: boolean }) {
       if (!path) return;
       const res = await api.exportQueryResult(connId, sqlToExport, format, path);
       toastSuccess(`已导出 ${res.rows} 行到 ${res.path}`);
+      if ((res.truncated ?? 0) > 0) {
+        toastInfo(
+          `${res.truncated} 个单元格超出 Excel 单元格上限（32767 字符）已被截断，完整内容请改用 CSV / JSON 导出`,
+        );
+      }
     } catch (err) {
       toastError(err);
     }

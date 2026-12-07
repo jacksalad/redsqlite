@@ -56,6 +56,89 @@ func rewriteCreateTableName(ddl, newName string) (string, error) {
 	return m[1] + quoted + strings.TrimSpace(ddl)[len(m[0]):], nil
 }
 
+// rewriteSelfReferences 把建表语句里指向本表的外键（REFERENCES <源表名>）改为指向新表名。
+// 只在改名传输时需要：自引用外键的父表就是这张表自己，表名变了引用不变，目标库里的
+// 外键就指向一个不存在的旧表名。按词法扫描（跳过注释与引号内的内容），只认
+// REFERENCES 关键字，其后的表名（可带 schema. 前缀）与源表名一致才替换；引用其他表的
+// 外键原样保留。词法上有问题时返回 false，由调用方整体回滚。
+func rewriteSelfReferences(ddl, sourceTable, quotedNew string) (string, bool) {
+	s := ddl
+	n := len(s)
+	i := 0
+	last := 0
+	var b strings.Builder
+	for i < n {
+		c := s[i]
+		switch {
+		case isSQLSpace(c):
+			i++
+		case c == '-' && i+1 < n && s[i+1] == '-':
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < n && s[i+1] == '*':
+			j := strings.Index(s[i+2:], "*/")
+			if j < 0 {
+				return "", false
+			}
+			i += j + 4
+		case c == '\'', c == '"', c == '`':
+			j := scanQuoted(s, i)
+			if j < 0 {
+				return "", false
+			}
+			i = j
+		case c == '[':
+			j := strings.IndexByte(s[i+1:], ']')
+			if j < 0 {
+				return "", false
+			}
+			i += j + 2
+		case isBareIdentStart(c):
+			start := i
+			j := i + 1
+			for j < n && isBareIdentPart(s[j]) {
+				j++
+			}
+			i = j
+			if !strings.EqualFold(s[start:j], "REFERENCES") {
+				continue
+			}
+			// REFERENCES 之后的表名：逐段读 ident（. ident）*，最后一段才是表名；
+			// 以点结尾的残缺名字不处理
+			pos := skipSpaceAndComments(s, j)
+			segStart, nameEnd := pos, -1
+			var name string
+			complete := false
+			for pos <= n {
+				v, e, ok := scanIdentifier(s, pos)
+				if !ok {
+					break
+				}
+				segStart, nameEnd, name = pos, e, v
+				next := skipSpaceAndComments(s, e)
+				if next < n && s[next] == '.' {
+					pos = next + 1
+					continue
+				}
+				complete = true
+				break
+			}
+			if !complete || !strings.EqualFold(name, sourceTable) {
+				continue
+			}
+			b.WriteString(s[last:segStart])
+			b.WriteString(quotedNew)
+			last = nameEnd
+			i = nameEnd
+		default:
+			i++
+		}
+	}
+	b.WriteString(s[last:])
+	return b.String(), true
+}
+
 // rewriteOnTarget 把 CREATE INDEX / CREATE TRIGGER 语句头部 `ON <表>` 的表名替换为新表名。
 // 从左到右按词法扫描：跳过空白、注释与引号内的内容，只在括号深度为 0 的位置匹配关键字。
 //   - 触发器：先找到事件关键字 UPDATE / INSERT / DELETE，其后的第一个顶层 ON 即目标表
@@ -301,32 +384,38 @@ const transferBatchSize = 1000
 // TransferProgress 传输进度回调：phase = copy / finalize。
 type TransferProgress func(phase string, copied int64)
 
+// TransferOutcome 传输执行结果：复制行数与新表里的外键违例数（见 countFKViolations）。
+type TransferOutcome struct {
+	Copied       int64
+	FKViolations int64
+}
+
 // Apply 执行传输：目标单事务（建表 → 拷数据 → 建索引 → 建触发器），
 // 任一步失败整体回滚目标侧；源侧只读不受影响。
 // 目标连接的 foreign_keys 由服务层在事务外切换（事务内是 no-op）。
-func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferRequest, progress TransferProgress) (int64, error) {
+func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferRequest, progress TransferProgress) (TransferOutcome, error) {
 	srcDB, err := r.store.DB(r.sourceID)
 	if err != nil {
-		return 0, err
+		return TransferOutcome{}, err
 	}
 	tgtDB, err := r.store.DB(r.targetID)
 	if err != nil {
-		return 0, err
+		return TransferOutcome{}, err
 	}
 
 	preview, err := r.Preview(ctx, req.SourceTable)
 	if err != nil {
-		return 0, err
+		return TransferOutcome{}, err
 	}
 
 	createSQL, err := rewriteCreateTableName(preview.SourceDDL, req.TargetTable)
 	if err != nil {
-		return 0, err
+		return TransferOutcome{}, err
 	}
 
 	quotedTarget, err := identifier.ValidateAndQuote(req.TargetTable)
 	if err != nil {
-		return 0, fmt.Errorf("目标表名非法: %w", err)
+		return TransferOutcome{}, fmt.Errorf("目标表名非法: %w", err)
 	}
 	// 新旧表名不同时，索引/触发器的 ON 子句要改指向新表名
 	rewriteOn := func(ddl, what string) (string, error) {
@@ -339,36 +428,47 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 		}
 		return rewritten, nil
 	}
+	// 自引用外键同理：父表就是这张表，表名变了 REFERENCES 要跟着变
+	if req.SourceTable != req.TargetTable {
+		rewritten, ok := rewriteSelfReferences(createSQL, req.SourceTable, quotedTarget)
+		if !ok {
+			return TransferOutcome{}, fmt.Errorf("建表语句中的自引用外键无法改写目标表名（已回滚）: %s", createSQL)
+		}
+		createSQL = rewritten
+	}
 
 	tx, err := tgtDB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("开启目标事务失败: %w", err)
+		return TransferOutcome{}, fmt.Errorf("开启目标事务失败: %w", err)
 	}
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, createSQL); err != nil {
-		return 0, fmt.Errorf("创建目标表失败（已回滚）: %w", err)
+		return TransferOutcome{}, fmt.Errorf("创建目标表失败（已回滚）: %w", err)
 	}
 
-	var copied int64
+	var out TransferOutcome
 	if req.IncludeData {
-		if copied, err = r.copyData(ctx, srcDB, tx, req, preview.RowCount, progress); err != nil {
-			return 0, err
+		if out.Copied, err = r.copyData(ctx, srcDB, tx, req, preview.RowCount, progress); err != nil {
+			return TransferOutcome{}, err
+		}
+		if out.FKViolations, err = r.countFKViolations(ctx, tx, req.TargetTable); err != nil {
+			return TransferOutcome{}, err
 		}
 	}
 
 	if progress != nil {
-		progress("finalize", copied)
+		progress("finalize", out.Copied)
 	}
 	// 索引/触发器按原文重建（ON 子句改写为目标表名；名称冲突时整体回滚）
 	if req.IncludeIndexes {
 		for _, ddl := range preview.IndexDDLs {
 			rewritten, err := rewriteOn(ddl, "索引")
 			if err != nil {
-				return 0, err
+				return TransferOutcome{}, err
 			}
 			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
-				return 0, fmt.Errorf("创建索引失败（已回滚）: %w", err)
+				return TransferOutcome{}, fmt.Errorf("创建索引失败（已回滚）: %w", err)
 			}
 		}
 	}
@@ -376,18 +476,43 @@ func (r *TransferRepository) Apply(ctx context.Context, req domain.TransferReque
 		for _, ddl := range preview.TriggerDDLs {
 			rewritten, err := rewriteOn(ddl, "触发器")
 			if err != nil {
-				return 0, err
+				return TransferOutcome{}, err
 			}
 			if _, err := tx.ExecContext(ctx, rewritten); err != nil {
-				return 0, fmt.Errorf("创建触发器失败（已回滚）: %w", err)
+				return TransferOutcome{}, fmt.Errorf("创建触发器失败（已回滚）: %w", err)
 			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("提交目标事务失败: %w", err)
+		return TransferOutcome{}, fmt.Errorf("提交目标事务失败: %w", err)
 	}
-	return copied, nil
+	return out, nil
+}
+
+// countFKViolations 在目标事务内清点新表的外键违例（可在事务内运行）。复制期间目标侧
+// 关闭了外键约束（自引用表的父行可能晚于子行写入），悬空引用——被引用的表没传、
+// 行不全，或源库自带的违例——只有在这里才查得出来。"父表不存在"由预检阻断，
+// 这里查到的是数据层面的缺口：不阻断传输，如实上报给用户。
+// 没有外键的表 SQLite 直接返回空结果，不需要另行判断。
+func (r *TransferRepository) countFKViolations(ctx context.Context, tx *sql.Tx, table string) (int64, error) {
+	quoted, err := identifier.ValidateAndQuote(table)
+	if err != nil {
+		return 0, fmt.Errorf("目标表名非法: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check("+quoted+")")
+	if err != nil {
+		return 0, fmt.Errorf("外键检查执行失败（已回滚）: %w", err)
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("外键检查读取失败（已回滚）: %w", err)
+	}
+	return n, nil
 }
 
 // copyData 分批拷贝数据：源侧 SELECT 一批 → 立即扫描到内存 → 关闭结果集 →

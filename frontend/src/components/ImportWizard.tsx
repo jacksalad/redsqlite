@@ -5,6 +5,7 @@ import { Modal } from "./Modal";
 import { useConnectionsStore } from "../stores/connectionsStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { toastError, toastSuccess } from "../stores/toastStore";
+import { requiresImportMapping } from "../utils/importMapping";
 import type { ColumnInfo, ImportPreview, SheetInfo } from "../types";
 
 interface ImportWizardProps {
@@ -120,11 +121,10 @@ export function ImportWizard({ connId, onClose }: ImportWizardProps) {
     }
   };
 
+  // 必须映射的只有 NOT NULL 且没有默认值的字段：导入引擎只写映射列，其余列由 INSERT 取默认值
   const notNullUnmapped = useMemo(() => {
     if (!columns) return [];
-    return columns.filter(
-      (c) => c.notNull && !c.primaryKey && (targetToSrc[c.name] ?? -1) < 0,
-    );
+    return columns.filter((c) => (targetToSrc[c.name] ?? -1) < 0 && requiresImportMapping(c));
   }, [columns, targetToSrc]);
 
   const doImport = async () => {
@@ -270,7 +270,7 @@ export function ImportWizard({ connId, onClose }: ImportWizardProps) {
       ) : (
         <div className="import-step">
           <p className="muted">
-            为目标表的每个字段选择来源列（按列名自动匹配，可调整；「不导入」表示留空）。
+            为目标表的每个字段选择来源列（按列名自动匹配，可调整；「不导入」表示不写入该字段，有默认值的取默认值）。
           </p>
           <label className="import-option">
             <input
@@ -283,7 +283,7 @@ export function ImportWizard({ connId, onClose }: ImportWizardProps) {
           </label>
           {notNullUnmapped.length > 0 && (
             <div className="notice">
-              以下 NOT NULL 字段未映射，无法导入：{notNullUnmapped.map((c) => c.name).join("、")}
+              以下 NOT NULL 且无默认值的字段未映射，无法导入：{notNullUnmapped.map((c) => c.name).join("、")}
             </div>
           )}
           <table className="import-map-table">

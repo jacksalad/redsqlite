@@ -175,7 +175,7 @@ func TestExecuteReturningShowsRows(t *testing.T) {
 // 就会再写一遍数据。必须在导出入口显式拒绝。
 func TestExportRejectsWriteReturning(t *testing.T) {
 	qsvc, conn, db := newQueryFixture(t)
-	exporter := NewExportService(qsvc.store)
+	exporter := NewExportService(qsvc.store, qsvc.apps)
 	out := filepath.Join(t.TempDir(), "returning.csv")
 
 	_, err := exporter.ExportQueryResult(conn, "INSERT INTO t (id) VALUES (9) RETURNING id", "csv", out)

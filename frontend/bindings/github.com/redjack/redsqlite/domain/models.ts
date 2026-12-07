@@ -361,6 +361,12 @@ export interface Settings {
      * 界面主题：system / light / dark
      */
     "theme": string;
+
+    /**
+     * 导出 CSV 时不给 = + - @ 开头的文本加单引号（默认 false = 转义，防 CSV 注入）。
+     * 用反向布尔是因为旧版 settings.json 没有这个键，零值必须落在安全的一侧。
+     */
+    "exportRawCSV": boolean;
 }
 
 /**
@@ -567,6 +573,12 @@ export interface TransferRequest {
 export interface TransferResult {
     "rowsCopied": number;
     "elapsedMs": number;
+
+    /**
+     * FKViolations 目标新表里没有对应父记录的外键引用数（被引用的表没传、行不全，
+     * 或源库自带的违例）。数据照常复制，由前端提示用户。
+     */
+    "fkViolations"?: number;
 }
 
 /**

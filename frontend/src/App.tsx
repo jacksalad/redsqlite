@@ -16,15 +16,19 @@ import { useSettingsStore } from "./stores/settingsStore";
 import { useTabsStore } from "./stores/tabsStore";
 import { useUiStore } from "./stores/uiStore";
 import { applyTheme } from "./utils/theme";
+import { visibleTabId } from "./utils/tabFocus";
 
 /** 内容区：所有 Tab 常驻挂载、只显示激活的那个（切换不丢状态，见 TabPanes）。 */
 function TabPages() {
   const tabs = useTabsStore((s) => s.tabs);
   const activeId = useTabsStore((s) => s.activeId);
+  const activeConnId = useConnectionsStore((s) => s.activeId);
+  // 只显示当前激活连接的 Tab（不变量 9）：连接与 Tab 的激活分属两个 store，
+  // 两步之间的中间态里宁可显示空状态，也不能把另一个库的页面顶出来
   return (
     <TabPanes
       items={tabs}
-      activeId={activeId}
+      activeId={visibleTabId(tabs, activeId, activeConnId)}
       render={(tab, active) => {
         if (tab.kind === "table") return <TableDataPage tab={tab} active={active} />;
         if (tab.kind === "structure") return <StructurePage tab={tab} active={active} />;

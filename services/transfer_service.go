@@ -82,39 +82,64 @@ func (s *TransferService) PreviewTransfer(req domain.TransferRequest) (domain.Tr
 		preview.Blocked = "目标连接以只读方式打开，无法写入"
 		return preview, nil
 	}
-	if exists, err := targetSch.NameExists(req.TargetTable); err != nil {
+	// SQLite 标识符不区分 ASCII 大小写：目标库已有 USERS 时，users 同样算同名冲突
+	if exists, err := targetSch.NameExistsFold(req.TargetTable); err != nil {
 		return domain.TransferPreview{}, err
 	} else if exists {
 		preview.Blocked = fmt.Sprintf("目标库已存在同名对象 %q（不支持覆盖，请更换目标表名）", req.TargetTable)
 		return preview, nil
 	}
 
-	preview.Warnings = s.transferWarnings(eng, req, preview)
+	// 外键引用的父表在目标库不存在：带数据传输会留下悬空引用（之后在目标库的本表上
+	// 增删改一律报错），预检期阻断；仅传结构可以，提示先传被引用表
+	missing, err := s.missingFKParents(req)
+	if err != nil {
+		return domain.TransferPreview{}, err
+	}
+	if len(missing) > 0 {
+		names := strings.Join(missing, "、")
+		if req.IncludeData {
+			preview.Blocked = fmt.Sprintf("外键引用的表在目标库不存在（%s）：请先传输被引用表，或取消勾选「复制数据」只传结构", names)
+			return preview, nil
+		}
+		preview.Warnings = append(preview.Warnings, fmt.Sprintf("外键引用的表在目标库不存在（%s）：之后向这张表写入数据前请先传输被引用表", names))
+	}
+
+	preview.Warnings = append(preview.Warnings, s.transferWarnings(req, preview)...)
 	return preview, nil
 }
 
-// transferWarnings 汇总依赖与行为提示（外键父表缺失、rowid 不保留等）。
-func (s *TransferService) transferWarnings(eng *repository.TransferRepository, req domain.TransferRequest, preview domain.TransferPreview) []string {
-	var warnings []string
-	// 外键：引用的父表若不在目标库，建表成功但写入数据会失败（外键约束）
+// missingFKParents 返回源表外键引用的、传输后在目标库依然不存在的父表名（去重排序）。
+// 自引用不算：建表后父表就是目标表自己（改名传输时 REFERENCES 一并改写，见引擎 Apply）。
+func (s *TransferService) missingFKParents(req domain.TransferRequest) ([]string, error) {
 	fks, err := repository.NewSchemaRepository(s.store, req.SourceConnID).GetTableForeignKeys(req.SourceTable)
-	if err == nil && len(fks) > 0 {
-		missing := map[string]bool{}
-		for _, fk := range fks {
-			missing[fk.RefTable] = true
+	if err != nil {
+		return nil, err
+	}
+	targetSch := repository.NewSchemaRepository(s.store, req.TargetConnID)
+	seen := map[string]bool{}
+	var missing []string
+	for _, fk := range fks {
+		key := strings.ToLower(fk.RefTable)
+		if key == "" || seen[key] || strings.EqualFold(fk.RefTable, req.SourceTable) {
+			continue
 		}
-		var missingList []string
-		for table := range missing {
-			exists, _ := repository.NewSchemaRepository(s.store, req.TargetConnID).NameExists(table)
-			if !exists {
-				missingList = append(missingList, table)
-			}
+		seen[key] = true
+		exists, err := targetSch.NameExistsFold(fk.RefTable)
+		if err != nil {
+			return nil, err
 		}
-		if len(missingList) > 0 {
-			sort.Strings(missingList)
-			warnings = append(warnings, "外键引用的表在目标库不存在，复制数据将失败（请先传输被引用表）："+strings.Join(missingList, "、"))
+		if !exists {
+			missing = append(missing, fk.RefTable)
 		}
 	}
+	sort.Strings(missing)
+	return missing, nil
+}
+
+// transferWarnings 汇总行为提示（自增计数、rowid 不保留、触发器依赖）。
+func (s *TransferService) transferWarnings(req domain.TransferRequest, preview domain.TransferPreview) []string {
+	var warnings []string
 	if req.IncludeData && preview.RowCount > 0 {
 		if strings.Contains(strings.ToUpper(preview.SourceDDL), "AUTOINCREMENT") {
 			warnings = append(warnings, "AUTOINCREMENT 自增计数不随传输复制（目标表按当前最大值重新计）")
@@ -129,6 +154,7 @@ func (s *TransferService) transferWarnings(eng *repository.TransferRepository, r
 
 // ApplyTransfer 执行传输（重新预检后执行）。目标侧 foreign_keys 在事务外
 // 关闭（事务内是 no-op），结束后恢复；任一步失败目标侧整体回滚。
+// 复制完成后、提交前清点新表的外键违例并随结果上报（数据层面的悬空引用不阻断）。
 func (s *TransferService) ApplyTransfer(req domain.TransferRequest) (domain.TransferResult, error) {
 	start := time.Now()
 	req, err := s.validate(req)
@@ -173,13 +199,15 @@ func (s *TransferService) ApplyTransfer(req domain.TransferRequest) (domain.Tran
 		})
 	}
 
-	copied, err := eng.Apply(ctx, req, emit)
+	out, err := eng.Apply(ctx, req, emit)
 	if err != nil {
 		slog.Error("跨连接传输失败", "source", req.SourceConnID+"."+req.SourceTable,
 			"target", req.TargetConnID+"."+req.TargetTable, "err", err)
 		return domain.TransferResult{}, err
 	}
 	slog.Info("跨连接传输完成", "source", req.SourceConnID+"."+req.SourceTable,
-		"target", req.TargetConnID+"."+req.TargetTable, "rows", copied)
-	return domain.TransferResult{RowsCopied: copied, ElapsedMs: time.Since(start).Milliseconds()}, nil
+		"target", req.TargetConnID+"."+req.TargetTable, "rows", out.Copied, "fkViolations", out.FKViolations)
+	return domain.TransferResult{
+		RowsCopied: out.Copied, FKViolations: out.FKViolations, ElapsedMs: time.Since(start).Milliseconds(),
+	}, nil
 }

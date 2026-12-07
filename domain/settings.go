@@ -7,6 +7,9 @@ type Settings struct {
 	EnableWAL      bool   `json:"enableWAL"`      // 打开数据库时启用 WAL 模式
 	MaxQueryRows   int    `json:"maxQueryRows"`   // 单次查询最大返回行数
 	Theme          string `json:"theme"`          // 界面主题：system / light / dark
+	// 导出 CSV 时不给 = + - @ 开头的文本加单引号（默认 false = 转义，防 CSV 注入）。
+	// 用反向布尔是因为旧版 settings.json 没有这个键，零值必须落在安全的一侧。
+	ExportRawCSV bool `json:"exportRawCSV"`
 }
 
 // 主题合法值。

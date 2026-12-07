@@ -19,6 +19,7 @@ import * as domain$0 from "../domain/models.js";
 /**
  * ApplyTransfer 执行传输（重新预检后执行）。目标侧 foreign_keys 在事务外
  * 关闭（事务内是 no-op），结束后恢复；任一步失败目标侧整体回滚。
+ * 复制完成后、提交前清点新表的外键违例并随结果上报（数据层面的悬空引用不阻断）。
  */
 export function ApplyTransfer(req: domain$0.TransferRequest): $CancellablePromise<domain$0.TransferResult> {
     return $Call.ByID(1002902502, req);

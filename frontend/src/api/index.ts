@@ -27,6 +27,7 @@ import type {
   QueryResult,
   RecentEntry,
   RedesignPreview,
+  Result as ExportResult,
   SchemaInfo,
   Settings,
   SheetInfo,
@@ -197,6 +198,7 @@ export const executeSqlBatch = (connId: string, sql: string): Promise<BatchResul
   QueryService.ExecuteBatch(connId, sql);
 
 // ---------- Export ----------
+// ExportResult.truncated：XLSX 中超出单元格上限（32767 字符）被截断的单元格数，页面据此提示。
 export const pickExportPath = (defaultName: string, format: string): Promise<string> =>
   ExportService.PickExportPath(defaultName, format);
 export const exportQueryResult = (
@@ -204,15 +206,13 @@ export const exportQueryResult = (
   sql: string,
   format: string,
   path: string,
-): Promise<{ path: string; rows: number }> =>
-  ExportService.ExportQueryResult(connId, sql, format, path);
+): Promise<ExportResult> => ExportService.ExportQueryResult(connId, sql, format, path);
 export const exportTable = (
   connId: string,
   table: string,
   format: string,
   path: string,
-): Promise<{ path: string; rows: number }> =>
-  ExportService.ExportTable(connId, table, format, path);
+): Promise<ExportResult> => ExportService.ExportTable(connId, table, format, path);
 
 // ---------- Import（CSV / Excel） ----------
 /** 弹出文件选择对话框（CSV / Excel），取消返回空字符串。 */

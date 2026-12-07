@@ -16,9 +16,26 @@ import (
 // 修改视图 = DROP + CREATE 在单事务中原子执行。
 
 // viewBodyRe 从 sqlite_master 的 CREATE VIEW 原文中提取视图名与主体。
-// 支持双引号/方括号/反引号/裸标识符四种引用形式。
+// 支持双引号/方括号/反引号/裸标识符四种引用形式；裸标识符按 SQLite 规则允许任意
+// 非 ASCII 字符（中文视图名不加引号也合法）。SQLite 保存建视图语句时会去掉
+// IF NOT EXISTS、schema 前缀与注释，原文总是 CREATE VIEW <名> AS <主体> 的形态。
 var viewBodyRe = regexp.MustCompile(
-	"(?is)^CREATE\\s+VIEW\\s+(?:\"((?:[^\"]|\"\")+)\"|\\[([^\\]]+)\\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\\s+AS\\s+(.+)$")
+	"(?is)^CREATE\\s+VIEW\\s+(?:\"((?:[^\"]|\"\")+)\"|\\[([^\\]]+)\\]|`([^`]+)`|" +
+		"([A-Za-z_\\x{80}-\\x{10FFFF}][A-Za-z0-9_$\\x{80}-\\x{10FFFF}]*))\\s+AS\\s+(.+)$")
+
+// parseViewDDL 从 CREATE VIEW 原文中提取视图名（还原真实写法，去掉引号与转义）与主体。
+// 解析不了时明确报错：把整条 DDL 当成主体回填，用户看到的是一段没法保存的定义。
+func parseViewDDL(ddl string) (name, body string, err error) {
+	// 前 4 个捕获组是四种引用形式的视图名，第 5 组是主体
+	if m := viewBodyRe.FindStringSubmatch(strings.TrimSpace(ddl)); m != nil {
+		for i := 1; i <= 4; i++ {
+			if m[i] != "" {
+				return strings.ReplaceAll(m[i], "\"\"", "\""), m[5], nil
+			}
+		}
+	}
+	return "", "", fmt.Errorf("无法解析建视图语句（形式不受支持），请到 SQL 页查看其定义")
+}
 
 // validateViewBody 校验视图主体：单条语句（防注入）且为查询。
 // 返回规范化后的主体文本。
@@ -71,19 +88,12 @@ func (s *SchemaService) GetViewDefinition(connID string, name string) (domain.Vi
 	if err != nil {
 		return domain.ViewSpec{}, err
 	}
-	body := ddl
-	if m := viewBodyRe.FindStringSubmatch(strings.TrimSpace(ddl)); m != nil {
-		// 前 4 个捕获组是四种引用形式的视图名，第 5 组是主体；
-		// 名称还原真实写法（去双引号转义）
-		for i := 1; i <= 4; i++ {
-			if m[i] != "" {
-				name = strings.ReplaceAll(m[i], "\"\"", "\"")
-				break
-			}
-		}
-		body = m[5]
+	defined, body, err := parseViewDDL(ddl)
+	if err != nil {
+		return domain.ViewSpec{}, fmt.Errorf("读取视图 %q 的定义失败: %w", name, err)
 	}
-	return domain.ViewSpec{Name: name, Body: body}, nil
+	// 以 DDL 原文里的写法为准（大小写可能与调用方传入的不同）
+	return domain.ViewSpec{Name: defined, Body: body}, nil
 }
 
 // PreviewCreateView 预览新建视图。

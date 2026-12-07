@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/redjack/redsqlite/domain"
+	"github.com/redjack/redsqlite/internal/appdata"
 	"github.com/redjack/redsqlite/internal/tabular"
 )
 
@@ -26,6 +27,21 @@ func countObjects(t *testing.T, db *sql.DB, typ, name string) int {
 		t.Fatalf("查询对象失败: %v", err)
 	}
 	return n
+}
+
+// newTestAppData 构造配置目录指向临时目录的设置存储
+// （appdata 经 os.UserConfigDir 定位，测试不得读写真实的 %APPDATA%）。
+func newTestAppData(t *testing.T) *appdata.Store {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	apps, err := appdata.New()
+	if err != nil {
+		t.Fatalf("初始化配置存储失败: %v", err)
+	}
+	return apps
 }
 
 // 回归（P2-14）：表名/列名含白名单以外的字符（经 SQL 页或外部工具建出）时，结构编辑、
@@ -161,7 +177,7 @@ func TestSpecialNamesExportImportView(t *testing.T) {
 
 	// 导出整表
 	out := filepath.Join(t.TempDir(), "special.csv")
-	res, err := NewExportService(svc.store).ExportTable(conn, "t+x（1）", "csv", out)
+	res, err := NewExportService(svc.store, newTestAppData(t)).ExportTable(conn, "t+x（1）", "csv", out)
 	if err != nil || res.Rows != 1 {
 		t.Fatalf("导出失败: %+v err=%v", res, err)
 	}

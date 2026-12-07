@@ -2,15 +2,18 @@ package services
 
 import (
 	"database/sql"
-
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/redjack/redsqlite/domain"
 	"github.com/redjack/redsqlite/repository"
 )
+
+// fkParentRe 提取建表语句里 REFERENCES 之后的父表名（裸名/双引号/方括号/反引号）。
+var fkParentRe = regexp.MustCompile(`(?i)REFERENCES\s+("[^"]*"|\[[^\]]*\]|` + "`[^`]*`" + `|[A-Za-z_][A-Za-z0-9_$]*)`)
 
 // newTransferFixture 建两个独立临时库（源/目标），返回传输服务与两个连接 ID。
 func newTransferFixture(t *testing.T) (*TransferService, string, string, *sql.DB, *sql.DB, *repository.Store) {
@@ -237,34 +240,178 @@ func TestTransferSameConnectionRejected(t *testing.T) {
 	}
 }
 
-func TestTransferForeignKeyWarning(t *testing.T) {
-	svc, srcConn, _, srcDB, _, store := newTransferFixture(t)
-
-	// 外键父表在目标库缺失 → 预检给出警告
-	if _, err := srcDB.Exec(`CREATE TABLE child (id INTEGER PRIMARY KEY, uid INT REFERENCES users(id))`); err != nil {
+// 回归（P3-26）：外键父表在目标库不存在时，预检说「复制数据将失败」，实际传输期间目标侧
+// 关闭了外键约束，数据照常复制成功，只是留下悬空引用——之后在目标库改动本表直接报
+// "no such table: main.users"。带数据传输必须在预检期阻断并说明出路；仅传结构可以，给提示。
+func TestTransferForeignKeyParentMissing(t *testing.T) {
+	svc, srcConn, tgtConn, srcDB, tgtDB, _ := newTransferFixture(t)
+	if _, err := srcDB.Exec(`CREATE TABLE child (id INTEGER PRIMARY KEY, uid INT REFERENCES users(id));
+		INSERT INTO child VALUES (1, 1), (2, 2)`); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
-	// 目标 = 同一 Store 下的第三个独立临时库（无 users 表）
-	path := filepath.Join(t.TempDir(), "tgt2.db")
-	os.WriteFile(path, nil, 0o644)
-	info, err := store.Open(path, false, false)
+
+	req := domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "child",
+		TargetConnID: tgtConn, TargetTable: "child", IncludeData: true,
+	}
+	preview, err := svc.PreviewTransfer(req)
 	if err != nil {
-		t.Fatalf("打开目标失败: %v", err)
+		t.Fatalf("预检失败: %v", err)
+	}
+	if preview.Blocked == "" || !strings.Contains(preview.Blocked, "users") || !strings.Contains(preview.Blocked, "被引用表") {
+		t.Fatalf("父表缺失时带数据传输应阻断并说明出路: blocked=%q warnings=%v", preview.Blocked, preview.Warnings)
+	}
+	// Apply 同样拒绝，目标库不留任何对象
+	if _, err := svc.ApplyTransfer(req); err == nil || !strings.Contains(err.Error(), "users") {
+		t.Fatalf("Apply 应拒绝并指出缺失的表: %v", err)
+	}
+	var objects int
+	if err := tgtDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`).Scan(&objects); err != nil || objects != 0 {
+		t.Fatalf("被拒绝的传输不应在目标库留下对象: %d %v", objects, err)
+	}
+
+	// 仅传结构：允许，但提示先传输被引用表
+	req.IncludeData = false
+	preview, err = svc.PreviewTransfer(req)
+	if err != nil {
+		t.Fatalf("预检失败: %v", err)
+	}
+	joined := strings.Join(preview.Warnings, "\n")
+	if preview.Blocked != "" || !strings.Contains(joined, "users") || !strings.Contains(joined, "被引用表") {
+		t.Fatalf("仅传结构应放行并提示: blocked=%q warnings=%v", preview.Blocked, preview.Warnings)
+	}
+}
+
+// 回归（P3-26）：自引用外键的父表就是这张表自己——同名传输不该报父表缺失；改名传输时
+// REFERENCES 子句必须跟着改名，否则目标库里的外键指向不存在的旧表名。
+func TestTransferSelfReference(t *testing.T) {
+	svc, srcConn, tgtConn, srcDB, tgtDB, _ := newTransferFixture(t)
+	if _, err := srcDB.Exec(`CREATE TABLE emp (
+		id INTEGER PRIMARY KEY, mgr INT REFERENCES emp(id), deputy INT REFERENCES "emp" (id));
+		INSERT INTO emp VALUES (1, NULL, NULL), (2, 1, 3), (3, 1, 2)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	// 行 2 引用行 3：按 rowid 顺序复制时父行晚于子行写入，靠关闭外键 + 提交前检查兜底
+
+	for _, target := range []string{"emp", "staff"} {
+		req := domain.TransferRequest{
+			SourceConnID: srcConn, SourceTable: "emp",
+			TargetConnID: tgtConn, TargetTable: target, IncludeData: true,
+		}
+		preview, err := svc.PreviewTransfer(req)
+		if err != nil {
+			t.Fatalf("预检失败: %v", err)
+		}
+		if joined := strings.Join(preview.Warnings, "\n"); preview.Blocked != "" || strings.Contains(joined, "不存在") {
+			t.Fatalf("自引用不是父表缺失: blocked=%q warnings=%v", preview.Blocked, preview.Warnings)
+		}
+		result, err := svc.ApplyTransfer(req)
+		if err != nil || result.RowsCopied != 3 || result.FKViolations != 0 {
+			t.Fatalf("自引用表传输（→ %s）结果异常: %+v err=%v", target, result, err)
+		}
+		var ddl string
+		if err := tgtDB.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, target).Scan(&ddl); err != nil {
+			t.Fatalf("读取目标 DDL 失败: %v", err)
+		}
+		// SQLite 保存的是建表 SQL 文本：同名传输保持原文，改名传输两处自引用都指向新表名
+		var refs []string
+		for _, m := range fkParentRe.FindAllStringSubmatch(ddl, -1) {
+			refs = append(refs, strings.Trim(m[1], "\"`[]"))
+		}
+		if len(refs) != 2 || !strings.EqualFold(refs[0], target) || !strings.EqualFold(refs[1], target) {
+			t.Fatalf("自引用外键应全部指向目标表名 %s: %v；DDL: %s", target, refs, ddl)
+		}
+		var violations int
+		if err := tgtDB.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check(?)`, target).Scan(&violations); err != nil || violations != 0 {
+			t.Fatalf("目标表不应有外键违例: %d %v", violations, err)
+		}
+		// 目标库外键约束已恢复：引用不存在的父行会被拒绝
+		if _, err := tgtDB.Exec(`INSERT INTO ` + target + ` (id, mgr) VALUES (9, 42)`); err == nil {
+			t.Fatalf("目标库的外键约束应在传输后生效: %s", target)
+		}
+	}
+}
+
+// 回归（P3-26）：父表存在但缺少被引用的行（或源库自身就带着违例）时预检无从提示，
+// 传输在提交前清点违例并如实上报，而不是静默留下悬空引用。
+func TestTransferReportsForeignKeyViolations(t *testing.T) {
+	svc, srcConn, tgtConn, srcDB, tgtDB, _ := newTransferFixture(t)
+	if _, err := srcDB.Exec(`CREATE TABLE child (id INTEGER PRIMARY KEY, uid INT REFERENCES users(id));
+		PRAGMA foreign_keys = OFF;
+		INSERT INTO child VALUES (1, 1), (2, 2), (3, 7);
+		PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	if _, err := tgtDB.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (1), (2)`); err != nil {
+		t.Fatalf("准备目标库失败: %v", err)
+	}
+
+	req := domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "child",
+		TargetConnID: tgtConn, TargetTable: "child", IncludeData: true,
+	}
+	preview, err := svc.PreviewTransfer(req)
+	if err != nil {
+		t.Fatalf("预检失败: %v", err)
+	}
+	if preview.Blocked != "" || strings.Contains(strings.Join(preview.Warnings, "\n"), "不存在") {
+		t.Fatalf("父表存在时不应按父表缺失处理: blocked=%q warnings=%v", preview.Blocked, preview.Warnings)
+	}
+	result, err := svc.ApplyTransfer(req)
+	if err != nil || result.RowsCopied != 3 || result.FKViolations != 1 {
+		t.Fatalf("应复制成功并报告 1 处悬空引用: %+v err=%v", result, err)
+	}
+
+	// 数据完整时不上报
+	if _, err := tgtDB.Exec(`INSERT INTO users VALUES (7)`); err != nil {
+		t.Fatalf("准备目标库失败: %v", err)
+	}
+	result, err = svc.ApplyTransfer(domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "child",
+		TargetConnID: tgtConn, TargetTable: "child2", IncludeData: true,
+	})
+	if err != nil || result.RowsCopied != 3 || result.FKViolations != 0 {
+		t.Fatalf("数据完整时不应上报违例: %+v err=%v", result, err)
+	}
+}
+
+// 回归（P3-26）：SQLite 的标识符不区分 ASCII 大小写。目标库已有 USERS 时，传输 users 应判定
+// 同名冲突（否则到 CREATE TABLE 才报 SQLite 原始错误）；外键父表 users 在目标库里叫 USERS
+// 也不算缺失。
+func TestTransferNameChecksIgnoreCase(t *testing.T) {
+	svc, srcConn, tgtConn, srcDB, tgtDB, _ := newTransferFixture(t)
+	if _, err := srcDB.Exec(`CREATE TABLE child (id INTEGER PRIMARY KEY, uid INT REFERENCES users(id));
+		INSERT INTO child VALUES (1, 1)`); err != nil {
+		t.Fatalf("建表失败: %v", err)
+	}
+	if _, err := tgtDB.Exec(`CREATE TABLE USERS (id INTEGER PRIMARY KEY); INSERT INTO USERS VALUES (1)`); err != nil {
+		t.Fatalf("准备目标库失败: %v", err)
 	}
 
 	preview, err := svc.PreviewTransfer(domain.TransferRequest{
 		SourceConnID: srcConn, SourceTable: "child",
-		TargetConnID: info.ConnID, TargetTable: "child", IncludeData: true,
+		TargetConnID: tgtConn, TargetTable: "child", IncludeData: true,
+	})
+	if err != nil || preview.Blocked != "" {
+		t.Fatalf("父表 USERS 满足外键，不应阻断: blocked=%q err=%v", preview.Blocked, err)
+	}
+	result, err := svc.ApplyTransfer(domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "child",
+		TargetConnID: tgtConn, TargetTable: "child", IncludeData: true,
+	})
+	if err != nil || result.FKViolations != 0 {
+		t.Fatalf("传输结果异常: %+v err=%v", result, err)
+	}
+
+	preview, err = svc.PreviewTransfer(domain.TransferRequest{
+		SourceConnID: srcConn, SourceTable: "users",
+		TargetConnID: tgtConn, TargetTable: "users", IncludeData: true,
 	})
 	if err != nil {
 		t.Fatalf("预检失败: %v", err)
 	}
-	if preview.Blocked != "" {
-		t.Fatalf("不应阻断: %s", preview.Blocked)
-	}
-	joined := strings.Join(preview.Warnings, "\n")
-	if !strings.Contains(joined, "users") || !strings.Contains(joined, "外键") {
-		t.Fatalf("缺少外键缺失提示: %v", preview.Warnings)
+	if preview.Blocked == "" || !strings.Contains(preview.Blocked, "同名") {
+		t.Fatalf("同名冲突应不区分大小写: blocked=%q", preview.Blocked)
 	}
 }
 

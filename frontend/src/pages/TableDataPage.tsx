@@ -9,10 +9,11 @@ import { InsertRowModal } from "../components/InsertRowModal";
 import { BlobViewerModal } from "../components/BlobViewerModal";
 import { useConnectionsStore } from "../stores/connectionsStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { toastError, toastSuccess } from "../stores/toastStore";
+import { toastError, toastInfo, toastSuccess } from "../stores/toastStore";
 import { FilterOp, type CellValue, type FilterCondition, type TableData, type Tab } from "../types";
 import { ROWID_COLUMN } from "../utils/constants";
 import { keyMapOfRow, keyOfRow } from "../utils/rowKeys";
+import { countKeyOf, shouldRecount } from "../utils/rowCount";
 import { narrowRows } from "../utils/rows";
 import { useOnReactivate } from "../utils/useOnReactivate";
 
@@ -59,6 +60,13 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [totalRows, setTotalRows] = useState<number | null>(null);
+  /** totalRows 的同步镜像：load 里要读最新值，又不能把它放进依赖（每次统计完成都会重建 load）。 */
+  const totalRowsRef = useRef<number | null>(null);
+  totalRowsRef.current = totalRows;
+  /** 上次行数统计对应的筛选；配合 rowCount.shouldRecount 决定取数后要不要重新 COUNT。 */
+  const countedFor = useRef<string | null>(null);
+  /** 行数统计是否在途：在途的统计会被下一次取数打断，取数完成后得重新发起。 */
+  const countPending = useRef(false);
   const countSeq = useRef(0);
   const loadSeq = useRef(0);
 
@@ -89,6 +97,8 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
       filter?: string;
       pageSize?: number;
       conditions?: FilterCondition[];
+      /** 强制重新统计行数：写操作、刷新之后数据可能变了 */
+      recount?: boolean;
     }) => {
       const n = opts?.nav ?? nav;
       const ps = opts?.pageSize ?? pageSize;
@@ -115,7 +125,16 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
         });
         if (loadSeq.current !== reqSeq) return;
         setData(result);
-        // 行数统计异步进行，大表 COUNT(*) 不阻塞浏览（V1.1）
+        // 行数统计异步进行，大表 COUNT(*) 不阻塞浏览（V1.1）。只翻页/改排序时筛选没变、
+        // 行数不会变，沿用已有统计：带筛选的 COUNT 是全表扫描，会占住连接拖慢后续操作
+        const countKey = countKeyOf(f, conds);
+        if (!shouldRecount(countedFor.current, countKey, totalRowsRef.current != null, opts?.recount, countPending.current)) {
+          return;
+        }
+        // 筛选变了：旧总数对应的是另一个行集，新统计出来之前不能显示它
+        if (countedFor.current !== countKey) setTotalRows(null);
+        countedFor.current = countKey;
+        countPending.current = true;
         const seq = ++countSeq.current;
         api
           .countTableRows(connId, table, f, conds)
@@ -123,7 +142,12 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
             if (countSeq.current === seq) setTotalRows(total);
           })
           .catch(() => {
+            // 统计失败或被更新的取数请求中断：结果作废，下一次取数会重新统计
             if (countSeq.current === seq) setTotalRows(null);
+          })
+          .finally(() => {
+            // 只清自己的在途标记：已被更新的统计接替时，在途的是那一个
+            if (countSeq.current === seq) countPending.current = false;
           });
       } catch (err) {
         if (loadSeq.current !== reqSeq) return;
@@ -137,7 +161,8 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
   );
 
   useEffect(() => {
-    void load({ nav: INITIAL_NAV });
+    countedFor.current = null;
+    void load({ nav: INITIAL_NAV, recount: true });
     setSelectedKeys(new Set());
     setTotalRows(null);
     setConditions([]);
@@ -146,24 +171,25 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [table]);
 
-  // F5 刷新（文档 5.2）：按当前导航位置重取本页。Tab 保活后所有表页都常驻监听，
+  // F5 刷新（文档 5.2）：按当前导航位置重取本页并重新统计。Tab 保活后所有表页都常驻监听，
   // 只有激活页可以响应，否则一次 F5 会把每个隐藏页都重取一遍
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "F5" && active) {
         e.preventDefault();
-        void load();
+        void load({ recount: true });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [load, active]);
 
-  // Tab 保活：切回本页时按当前位置重取，保证看到的是最新数据；正在编辑的单元格不打断
+  // Tab 保活：切回本页时按当前位置重取（期间数据可能被别处改动，行数一并重新统计），
+  // 保证看到的是最新数据；正在编辑的单元格不打断
   const editingRef = useRef(editing);
   editingRef.current = editing;
   useOnReactivate(active, () => {
-    if (!editingRef.current) void load();
+    if (!editingRef.current) void load({ recount: true });
   });
 
   // 生成的绑定类型把每行标为可空，统一过滤收窄（见 utils/rows）
@@ -313,7 +339,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
     try {
       await api.updateCell(connId, table, keyMap, column, value === undefined ? null : value);
       toastSuccess("已更新");
-      await load();
+      await load({ recount: true });
     } catch (err) {
       toastError(err); // 保留原值并提示（文档 12）
     }
@@ -328,7 +354,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
       const n = await api.deleteRows(connId, table, keys);
       toastSuccess(`已删除 ${n} 行`);
       setSelectedKeys(new Set());
-      await load();
+      await load({ recount: true });
     } catch (err) {
       toastError(err);
     }
@@ -342,7 +368,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
       const n = await api.duplicateRows(connId, table, keys);
       toastSuccess(`已复制 ${n} 行`);
       setSelectedKeys(new Set());
-      await load();
+      await load({ recount: true });
     } catch (err) {
       toastError(err);
     }
@@ -354,6 +380,11 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
       if (!path) return;
       const result = await api.exportTable(connId, table, format, path);
       toastSuccess(`已导出 ${result.rows} 行到 ${result.path}`);
+      if ((result.truncated ?? 0) > 0) {
+        toastInfo(
+          `${result.truncated} 个单元格超出 Excel 单元格上限（32767 字符）已被截断，完整内容请改用 CSV / JSON 导出`,
+        );
+      }
     } catch (err) {
       toastError(err);
     }
@@ -363,7 +394,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
     <div className="page table-data-page">
       <div className="page-toolbar">
         <div className="page-toolbar-group">
-          <button className="btn" onClick={() => void load()} disabled={loading} title="刷新（F5）">
+          <button className="btn" onClick={() => void load({ recount: true })} disabled={loading} title="刷新（F5）">
             <RefreshCw size={13} className={loading ? "spin" : ""} /> 刷新
           </button>
           {editable && (
@@ -575,7 +606,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
           connId={connId}
           table={table}
           onClose={() => setInsertOpen(false)}
-          onInserted={() => void load()}
+          onInserted={() => void load({ recount: true })}
         />
       )}
 
@@ -591,7 +622,7 @@ export function TableDataPage({ tab, active }: TableDataPageProps) {
             !keyColumns.includes(blobCell.column)
           }
           onClose={() => setBlobCell(null)}
-          onSaved={() => void load()}
+          onSaved={() => void load({ recount: true })}
         />
       )}
 

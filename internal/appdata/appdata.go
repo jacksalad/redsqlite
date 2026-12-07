@@ -59,19 +59,41 @@ func (s *Store) loadLocked() {
 	s.loaded = true
 	s.s = domain.DefaultSettings()
 
-	if data, err := os.ReadFile(filepath.Join(s.dir, settingsFile)); err == nil {
-		var loaded domain.Settings
-		if json.Unmarshal(data, &loaded) == nil {
-			s.s = mergeSettings(loaded)
-		}
+	// 配置损坏（写到一半断电、被外部工具改坏）时坏文件挪到一旁保留、记日志，
+	// 这里回落默认值；不留坏文件在原位——它每次启动都解析失败，而下次保存本来就会覆盖它
+	var settings domain.Settings
+	if readConfig(filepath.Join(s.dir, settingsFile), &settings) {
+		s.s = mergeSettings(settings)
 	}
 
-	if data, err := os.ReadFile(filepath.Join(s.dir, recentFile)); err == nil {
-		var loaded []domain.RecentEntry
-		if json.Unmarshal(data, &loaded) == nil {
-			s.recent = loaded
-		}
+	var recent []domain.RecentEntry
+	if readConfig(filepath.Join(s.dir, recentFile), &recent) {
+		s.recent = recent
 	}
+}
+
+// readConfig 读入并解码一份配置 JSON，返回是否成功。文件不存在或内容损坏返回 false
+// （由调用方回落默认值）；损坏的文件交给 quarantine 保留。
+func readConfig(path string, into any) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	if err := json.Unmarshal(data, into); err != nil {
+		quarantine(path, err)
+		return false
+	}
+	return true
+}
+
+// quarantine 把解析失败的配置文件挪成 <文件名>.corrupt（替换旧副本）并记日志。
+func quarantine(path string, cause error) {
+	backup := path + ".corrupt"
+	if err := os.Rename(path, backup); err != nil {
+		slog.Error("配置文件损坏，已回落默认值；损坏文件无法移走", "path", path, "err", cause, "moveErr", err)
+		return
+	}
+	slog.Warn("配置文件损坏，已回落默认值（损坏文件保留为副本）", "path", path, "backup", backup, "err", cause)
 }
 
 func mergeSettings(s domain.Settings) domain.Settings {
@@ -86,16 +108,41 @@ func mergeSettings(s domain.Settings) domain.Settings {
 		d.MaxQueryRows = s.MaxQueryRows
 	}
 	d.EnableWAL = s.EnableWAL
+	d.ExportRawCSV = s.ExportRawCSV
 	d.Theme = domain.ValidTheme(s.Theme)
 	return d
 }
 
+// writeJSON 原子写入：先写同目录的临时文件，落盘后改名覆盖目标。直接 WriteFile 是
+// 先截断后写，断电/崩溃时会留下空文件或半截 JSON，下次启动配置就全丢了。
 func writeJSON(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // 改名成功后临时路径已不存在，这次删除只会扑空
+
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// CreateTemp 建的是 0600，恢复成常规文件权限
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // Settings 返回当前设置。
@@ -106,7 +153,7 @@ func (s *Store) Settings() domain.Settings {
 	return s.s
 }
 
-// UpdateSettings 校验并保存设置。
+// UpdateSettings 校验并保存设置。写入失败时内存与磁盘上的设置都保持原样。
 func (s *Store) UpdateSettings(next domain.Settings) (domain.Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,9 +161,12 @@ func (s *Store) UpdateSettings(next domain.Settings) (domain.Settings, error) {
 	if err := s.ensureDir(); err != nil {
 		return s.s, fmt.Errorf("创建配置目录失败: %w", err)
 	}
-	s.s = mergeSettings(next)
-	err := writeJSON(filepath.Join(s.dir, settingsFile), s.s)
-	return s.s, err
+	merged := mergeSettings(next)
+	if err := writeJSON(filepath.Join(s.dir, settingsFile), merged); err != nil {
+		return s.s, fmt.Errorf("保存设置失败: %w", err)
+	}
+	s.s = merged
+	return s.s, nil
 }
 
 // Recent 返回最近打开列表（新的在前）。

@@ -170,7 +170,6 @@ export function SchemaTree() {
             key={t.name}
             className="tree-item-row"
             onContextMenu={(e) => {
-              if (!writable) return;
               e.preventDefault();
               setMenu({ x: e.clientX, y: e.clientY, table: t.name });
             }}
@@ -213,7 +212,6 @@ export function SchemaTree() {
             key={v.name}
             className="tree-item-row"
             onContextMenu={(e) => {
-              if (!writable) return;
               e.preventDefault();
               setViewMenu({ x: e.clientX, y: e.clientY, view: v.name });
             }}
@@ -291,9 +289,11 @@ export function SchemaTree() {
             {
               label: "新建索引",
               icon: <Plus size={13} />,
+              disabled: !writable,
               onClick: () => setCreateIndexFor(menu.table),
             },
             {
+              // 源库只读也能传输：传输只读取源表
               label: "传输到其他库…",
               icon: <ArrowRightLeft size={13} />,
               onClick: () => setTransferTable(menu.table),
@@ -301,12 +301,14 @@ export function SchemaTree() {
             {
               label: "重命名表",
               icon: <Pencil size={13} />,
+              disabled: !writable,
               onClick: () => flow.beginRenameTable(menu.table),
             },
             {
               label: "删除表",
               icon: <Trash2 size={13} />,
               danger: true,
+              disabled: !writable,
               onClick: () => flow.confirmDropTable(menu.table),
             },
           ]}
@@ -324,12 +326,14 @@ export function SchemaTree() {
             {
               label: "编辑视图",
               icon: <Pencil size={13} />,
+              disabled: !writable,
               onClick: () => setViewDesigner({ view: viewMenu.view }),
             },
             {
               label: "删除视图",
               icon: <Trash2 size={13} />,
               danger: true,
+              disabled: !writable,
               onClick: () => void confirmDropView(viewMenu.view),
             },
           ]}

@@ -1,4 +1,5 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
+import { pageSizeOptions } from "../utils/settingsInput";
 
 interface PaginationProps {
   /** cursor：游标分页（默认顺序，无总页数）；offset：排序等场景的页码分页 */
@@ -79,7 +80,7 @@ export function Pagination({
             onChange={(e) => onPageSize(Number(e.target.value))}
             title="每页行数"
           >
-            {[50, 100, 200, 500].map((n) => (
+            {pageSizeOptions(pageSize).map((n) => (
               <option key={n} value={n}>
                 {n} 行/页
               </option>

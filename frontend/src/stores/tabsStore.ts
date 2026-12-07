@@ -18,8 +18,8 @@ interface TabsState {
   renameTableTabs: (connId: string, oldName: string, newName: string) => void;
   /** 表删除后关闭相关 Tab。 */
   closeTableTabs: (connId: string, name: string) => void;
-  /** 连接关闭后清理其全部 Tab（V2.1）。 */
-  closeConnTabs: (connId: string) => void;
+  /** 连接关闭后清理其全部 Tab（V2.1）。fallbackConnId 是此后激活的连接：当前 Tab 被清掉时在它名下挑一个接替。 */
+  closeConnTabs: (connId: string, fallbackConnId?: string) => void;
 }
 
 let nextSeq = 1;
@@ -28,15 +28,15 @@ function findExisting(tabs: Tab[], connId: string, kind: TabKind, table?: string
   return tabs.find((t) => t.connId === connId && t.kind === kind && t.table === table);
 }
 
-function dropTabs(tabs: Tab[], activeId: string | null, keep: (t: Tab) => boolean) {
+function dropTabs(tabs: Tab[], activeId: string | null, keep: (t: Tab) => boolean, connId?: string) {
   const rest = tabs.filter(keep);
-  const activeGone = activeId === null || !rest.some((t) => t.id === activeId);
-  const nextActive = activeGone
-    ? rest.length > 0
-      ? rest[rest.length - 1].id
-      : null
-    : activeId;
-  return { tabs: rest, activeId: nextActive };
+  if (activeId !== null && rest.some((t) => t.id === activeId)) {
+    return { tabs: rest, activeId };
+  }
+  // 当前 Tab 被清掉时，只在 connId 名下挑最近的 Tab 接替：接替的必须属于当前激活的连接
+  // （不变量 9），否则内容区显示的是另一个库的页面，而标签栏按激活连接过滤后是空的
+  const siblings = connId ? rest.filter((t) => t.connId === connId) : [];
+  return { tabs: rest, activeId: siblings.length > 0 ? siblings[siblings.length - 1].id : null };
 }
 
 export const useTabsStore = create<TabsState>((set, get) => ({
@@ -89,8 +89,10 @@ export const useTabsStore = create<TabsState>((set, get) => ({
 
   activate: (id) => set({ activeId: id }),
 
-  closeTab: (id) =>
-    set((s) => dropTabs(s.tabs, s.activeId, (t) => t.id !== id)),
+  closeTab: (id) => {
+    const connId = get().tabs.find((t) => t.id === id)?.connId;
+    set((s) => dropTabs(s.tabs, s.activeId, (t) => t.id !== id, connId));
+  },
 
   focusConn: (connId) =>
     set((s) => {
@@ -113,8 +115,8 @@ export const useTabsStore = create<TabsState>((set, get) => ({
     })),
 
   closeTableTabs: (connId, name) =>
-    set((s) => dropTabs(s.tabs, s.activeId, (t) => !(t.connId === connId && t.table === name))),
+    set((s) => dropTabs(s.tabs, s.activeId, (t) => !(t.connId === connId && t.table === name), connId)),
 
-  closeConnTabs: (connId) =>
-    set((s) => dropTabs(s.tabs, s.activeId, (t) => t.connId !== connId)),
+  closeConnTabs: (connId, fallbackConnId) =>
+    set((s) => dropTabs(s.tabs, s.activeId, (t) => t.connId !== connId, fallbackConnId)),
 }));

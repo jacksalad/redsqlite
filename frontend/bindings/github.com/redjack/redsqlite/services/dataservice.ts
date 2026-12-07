@@ -4,6 +4,13 @@
 /**
  * DataService 分页查询、编辑、插入、删除（文档 7.4）。
  * V2.1：所有方法以 connID 指定目标连接，仓库按连接临时构造。
+ * 
+ * 每个连接只有一个句柄，慢请求跑着的时候同库的其他请求一律排队。浏览场景里
+ * 被取代的请求（同一张表更早的取数、过期的行数统计）结果本来就会被前端丢弃，
+ * 却照样占着连接，所以登记在册，新请求到来时立即中断旧的：
+ *   - pages：按 连接+表 记录进行中的取数请求（其他表的请求互不干扰）；
+ *   - counts：按 连接 记录进行中的行数统计（大表 COUNT(*) 是全表扫描，
+ *     相对任何新的取数请求都已过期）。
  * @module
  */
 
@@ -18,6 +25,7 @@ import * as domain$0 from "../domain/models.js";
 /**
  * CountTableRows 异步统计行数（V1.1：翻页不再阻塞在 COUNT(*) 上）。
  * 可同时带快速文本过滤与结构化筛选（V3.0）。
+ * 每个连接同时只保留最新一次统计：新的统计开始前先中断该连接上进行中的旧统计。
  */
 export function CountTableRows(connID: string, table: string, filter: string, conditions: domain$0.FilterCondition[] | null): $CancellablePromise<number> {
     return $Call.ByID(2881368880, connID, table, filter, conditions);

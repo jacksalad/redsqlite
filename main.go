@@ -42,7 +42,7 @@ func main() {
 			application.NewService(services.NewSchemaService(store)),
 			application.NewService(services.NewDataService(store)),
 			application.NewService(services.NewQueryService(store, apps)),
-			application.NewService(services.NewExportService(store)),
+			application.NewService(services.NewExportService(store, apps)),
 			application.NewService(services.NewImportService(store)),
 			application.NewService(services.NewFileService()),
 			application.NewService(services.NewRecentService(apps)),
